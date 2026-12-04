@@ -35,6 +35,46 @@ export interface VerifyOutput {
   truncated: boolean;
 }
 
+// Split command into argv array for shell:false execution
+function splitVerifyCommand(command: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
+
 export const runVerifyTool = defineTool({
   name: 'run_verify',
   description:
@@ -56,10 +96,14 @@ export const runVerifyTool = defineTool({
       const env = filteredVerifyEnv();
       const start = Date.now();
 
-      const child = spawn(input.command, {
+      const argv = splitVerifyCommand(input.command);
+      if (argv.length === 0) {
+        throw Object.assign(new Error('Empty verify command'), { code: TOOL_ERROR_CODES.INVALID_INPUT });
+      }
+      const child = spawn(argv[0]!, argv.slice(1), {
         cwd,
         env,
-        shell: true,
+        shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         signal: ctx.signal,

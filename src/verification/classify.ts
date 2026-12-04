@@ -3,7 +3,7 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { filteredVerifyEnv } from './registry.js';
 import { cappedOutput } from '../shared/output-cap.js';
 import type { Failure, FailureType } from './detect.js';
@@ -60,11 +60,53 @@ export function classifyFailure(
   return 'introduced';
 }
 
+// Split command into argv array for shell:false execution
+function splitVerifyCommand(command: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
+
 export async function rerunOnce(cwd: string, command: string, timeoutMs = 45_000): Promise<boolean> {
   return new Promise((resolve) => {
-    const child = spawn(command, { cwd, shell: true, env: filteredVerifyEnv() });
+    const argv = splitVerifyCommand(command);
+    if (argv.length === 0) { resolve(false); return; }
+    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let done = false;
-    const t = setTimeout(() => { if (!done) { done = true; try { child.kill('SIGKILL'); } catch { /* ignore — best-effort kill */ } resolve(false); } }, timeoutMs);
+    const t = setTimeout(() => { if (!done) { done = true; try { child.kill('SIGKILL'); } catch { /* ignore */ } resolve(false); } }, timeoutMs);
     child.on('close', (code) => { if (done) return; done = true; clearTimeout(t); resolve(code === 0); });
     child.on('error', () => { if (done) return; done = true; clearTimeout(t); resolve(false); });
   });
@@ -84,7 +126,6 @@ export async function gatherRepairContext(cwd: string, failure: Failure | undefi
       const full = path.join(cwd, f.path);
       try {
         const raw = fs.readFileSync(full, 'utf-8');
-        // slice around failing line if available
         const lines = raw.split('\n');
         const start = Math.max(0, (f.line ?? 1) - 20);
         const end = Math.min(lines.length, (f.line ?? 1) + 20);
@@ -105,11 +146,14 @@ export async function gatherRepairContext(cwd: string, failure: Failure | undefi
  * `git diff -U2 | head -n 300`: the pipe bounds a well-behaved shell, this
  * bounds one that ignores it (subshell, `;` chain, verbose stderr). Without a
  * cap a chatty command grew the heap without limit before the 4000-char slice.
+ * Uses shell:false with argv splitting for security.
  */
 const MAX_PIPE_BYTES = 64 * 1024;
 function execCapturePipe(cwd: string, cmd: string): Promise<string> {
   return new Promise((resolve) => {
-    const child = spawn(cmd, { cwd, shell: true, env: filteredVerifyEnv() });
+    const argv = splitVerifyCommand(cmd);
+    if (argv.length === 0) { resolve(''); return; }
+    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const sink = cappedOutput(MAX_PIPE_BYTES);
     child.stdout.on('data', (b: Buffer) => sink.push(b));
     child.stderr.on('data', (b: Buffer) => sink.push(b));
@@ -122,7 +166,7 @@ function execCapturePipe(cwd: string, cmd: string): Promise<string> {
 const MAX_BLAME_BYTES = 16 * 1024;
 function execCaptureArgv(cwd: string, file: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {
-    const child = spawn('git', [...args, file], { cwd, shell: false, env: filteredVerifyEnv() });
+    const child = spawn('git', [...args, file], { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const sink = cappedOutput(MAX_BLAME_BYTES);
     child.stdout.on('data', (b: Buffer) => sink.push(b));
     child.stderr.on('data', (b: Buffer) => sink.push(b));

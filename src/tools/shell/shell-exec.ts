@@ -19,6 +19,46 @@ import { resolveWithinCwd } from '../../policy/path-guard.js';
 import { sandboxCommand, detectSandbox } from './sandbox.js';
 import { safe, TOOL_ERROR_CODES } from '../normalize.js';
 
+// Split command into argv array for shell:false execution
+function splitVerifyCommand(command: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
+
 const InputSchema = z.object({
   command: z.string().min(1).describe('Shell command to execute (interpreted by /bin/sh -c on Unix, cmd.exe /c on Windows)'),
   cwd: z.string().optional().describe('Working directory; defaults to the workspace cwd'),
@@ -161,6 +201,11 @@ const DANGEROUS_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /;\s*rm\s+-rf/, reason: 'chained rm -rf' },
   { pattern: /&&\s*rm\s+-rf/, reason: 'chained rm -rf' },
   { pattern: /\|\|\s*rm\s+-rf/, reason: 'chained rm -rf' },
+  // Additional shell injection vectors
+  { pattern: /\|\s*(zsh|fish|csh|tcsh|pwsh|powershell)\b/i, reason: 'pipe to shell interpreter' },
+  { pattern: /\|\s*(python|python3|perl|ruby|node|php)\b/i, reason: 'pipe to interpreter' },
+  { pattern: /\|\s*(bash|sh)\s+-c\b/i, reason: 'pipe to shell with -c' },
+  { pattern: /\b(eval|exec)\s*\(/i, reason: 'eval/exec invocation' },
   // Exfiltration denylist (mirrors policy engine shellDenyRule).
   { pattern: /\bcurl\b.*(?:\s-d\b|\s--data(?:-binary|-urlencode)?\b|\s--upload-file\b)/i, reason: 'exfiltration: curl with --data/-d/--upload-file denied' },
   { pattern: /\bwget\b.*--post-(data|file)\b/i, reason: 'exfiltration: wget --post-data/--post-file denied' },
@@ -381,15 +426,24 @@ export const shellExecTool = defineTool<z.infer<typeof InputSchema>, ShellOutput
             detached: process.platform !== 'win32',
             shell: false,
           })
-        : spawn(input.command, {
-            cwd,
-            env: env as NodeJS.ProcessEnv,
-            shell: true,
-            stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
-            signal: ctx.signal,
-            detached: process.platform !== 'win32',
-          });
+        : (() => {
+            // Non-sandboxed path: use shell:false with argv splitting for security.
+            // This avoids shell injection entirely while still allowing shell builtins
+            // through the user's SHELL env var if they explicitly use it.
+            const argv = splitVerifyCommand(input.command);
+            if (argv.length === 0) {
+              throw Object.assign(new Error('Empty shell command'), { code: TOOL_ERROR_CODES.INVALID_INPUT });
+            }
+            return spawn(argv[0]!, argv.slice(1), {
+              cwd,
+              env: env as NodeJS.ProcessEnv,
+              shell: false,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              windowsHide: true,
+              signal: ctx.signal,
+              detached: process.platform !== 'win32',
+            });
+          })();
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];

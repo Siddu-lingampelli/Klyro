@@ -22,8 +22,8 @@
  *
  * `loadHooks` never throws — a missing file is `[]`, an invalid file is
  * `[]` plus a one-time stderr warning per path. `runHook` spawns the
- * command with `shell: true` (commands are strings, must work on win +
- * posix), a default 30s timeout, a filtered env, `KLYRO_TOOL_NAME` /
+ * command with `shell: false` (argv splitting for security; commands must be
+ * executable on win + posix), a default 30s timeout, a filtered env, `KLYRO_TOOL_NAME` /
  * `KLYRO_TOOL_INPUT_JSON` for inspection, AND the full JSON payload on
  * stdin (`{ event, tool, input, sessionId, ... }`).
  */
@@ -35,6 +35,46 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { stripBom } from '../shared/json.js';
+
+// Split command into argv array for shell:false execution
+function splitVerifyCommand(command: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
 
 export const HookEventSchema = z.enum(['preToolUse', 'postToolUse', 'sessionStart', 'sessionEnd', 'stop']);
 export type HookEvent = z.infer<typeof HookEventSchema>;
@@ -143,10 +183,10 @@ function globalHooksPath(): string {
  * Load hooks for a run. Global first, then project — a project hook with
  * the same `name` replaces the global one. Never throws.
  *
- * Project hooks are repo-authored and run with `shell: true`, so they are
- * gated on trust (see `projectHooksTrusted`): a cloned repo must not execute
- * code just because someone ran `klyro` in it, and an untrusted project can
- * not shadow a global hook by name.
+ * Project hooks are repo-authored and run with `shell: false` (argv splitting
+ * for security), so they are gated on trust (see `projectHooksTrusted`): a
+ * cloned repo must not execute code just because someone ran `klyro` in it,
+ * and an untrusted project cannot shadow a global hook by name.
  */
 export function loadHooks(cwd: string): Hook[] {
   let out: Hook[] = [];
@@ -349,20 +389,25 @@ export function runHook(hook: Hook, ctx: HookContext, stdinJson?: unknown): Prom
     } catch {
       payload = '{}';
     }
-    let child;
-    try {
-      child = spawn(hook.command, {
-        cwd: process.cwd(),
-        shell: true,
-        windowsHide: true,
-        timeout: timeoutMs,
-        env,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-    } catch (err) {
-      resolve({ ok: false, exitCode: -1, stdout: '', stderr: String(err instanceof Error ? err.message : err).slice(0, MAX_HOOK_OUTPUT_CHARS) });
-      return;
-    }
+    const argv = splitVerifyCommand(hook.command);
+      let child;
+      if (argv.length === 0) {
+        resolve({ ok: false, exitCode: -1, stdout: '', stderr: 'Empty hook command' });
+        return;
+      }
+      try {
+        child = spawn(argv[0]!, argv.slice(1), {
+          cwd: process.cwd(),
+          shell: false,
+          windowsHide: true,
+          timeout: timeoutMs,
+          env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        resolve({ ok: false, exitCode: -1, stdout: '', stderr: String(err instanceof Error ? err.message : err).slice(0, MAX_HOOK_OUTPUT_CHARS) });
+        return;
+      }
     let stdout = '';
     let stderr = '';
     child.stdout?.on('data', (d: Buffer | string) => {

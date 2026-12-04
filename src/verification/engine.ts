@@ -45,6 +45,7 @@ const MAX_VERIFY_BYTES = 256 * 1024;
 // or auto-detected package scripts (never model-controlled), so shell
 // metacharacters ($(), backticks, pipes) that are legitimate in test scripts
 // are allowed here — unlike shell_exec's model-facing denylist.
+// Extended with additional injection vectors for defense in depth.
 const DANGEROUS_VERIFY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /rm\s+-rf?\s+\//, reason: 'recursive delete at filesystem root' },
   { pattern: /rm\s+-rf?\s+\/\/+/, reason: 'recursive delete at filesystem root (//)' },
@@ -68,7 +69,55 @@ const DANGEROUS_VERIFY_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   { pattern: /;\s*rm\s+-rf/, reason: 'chained rm -rf' },
   { pattern: /&&\s*rm\s+-rf/, reason: 'chained rm -rf' },
   { pattern: /\|\|\s*rm\s+-rf/, reason: 'chained rm -rf' },
+  // Additional shell injection vectors
+  { pattern: /\$\(/, reason: 'command substitution $()' },
+  { pattern: /`[^`]*`/, reason: 'command substitution via backticks' },
+  { pattern: /\|\s*(bash|sh|zsh|fish|csh|tcsh|pwsh|powershell)\b/i, reason: 'pipe to shell interpreter' },
+  { pattern: /\|\s*(python|python3|perl|ruby|node|php)\b/i, reason: 'pipe to interpreter' },
+  { pattern: /\|\s*(bash|sh)\s+-c\b/i, reason: 'pipe to shell with -c' },
+  { pattern: /\b(eval|exec)\s*\(/i, reason: 'eval/exec invocation' },
 ];
+
+// Split command into argv array for shell:false execution (more secure)
+function splitVerifyCommand(command: string): string[] {
+  // Basic shell splitting — handles quotes, escapes
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
 
 export async function verify(opts: VerifyOptions): Promise<VerifyResult> {
   const sid = opts.sessionId ?? 'ephemeral';
@@ -98,13 +147,32 @@ export async function verify(opts: VerifyOptions): Promise<VerifyResult> {
   const timeout = opts.timeoutMs ?? 5 * 60 * 1000;
   return new Promise((resolve) => {
     // S2: verify commands run with filtered env; servers needing keys must use explicit config.
-    const child = spawn(opts.command, { cwd: opts.cwd, shell: true, env: filteredVerifyEnv() });
+    // Use shell:false with split argv for security — avoids shell injection entirely.
+    const argv = splitVerifyCommand(opts.command);
+    if (argv.length === 0) {
+      emitFailed('Empty verify command');
+      resolve({
+        ok: false,
+        exitCode: -1,
+        stdout: '',
+        stderr: 'Empty verify command',
+        failure: { type: 'runtime' as FailureType, files: [], raw: 'Empty verify command', exitCode: -1 },
+      });
+      return;
+    }
+    const child = spawn(argv[0]!, argv.slice(1), {
+      cwd: opts.cwd,
+      shell: false,
+      env: filteredVerifyEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
     const outCap = cappedOutput(MAX_VERIFY_BYTES);
     const errCap = cappedOutput(MAX_VERIFY_BYTES);
     let done = false;
     const killTree = () => {
       // Match run_verify/shell_exec: tree-kill so grandchildren die too.
-      // child.kill() alone only takes the /bin/sh (or cmd) wrapper.
+      // child.kill() alone only takes the wrapper.
       if (process.platform === 'win32') {
         try {
           spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true });

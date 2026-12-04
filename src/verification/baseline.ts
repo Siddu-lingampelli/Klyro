@@ -84,18 +84,63 @@ export async function runBaseline(cwd: string, command?: string, timeoutMs = 90_
   return baseline;
 }
 
+// Split command into argv array for shell:false execution
+function splitVerifyCommand(command: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
+
 const MAX_BASELINE_BYTES = 256 * 1024;
 function runCmd(cwd: string, command: string, timeoutMs: number): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     // S2: verify commands run with filtered env; servers needing keys must use explicit config.
-    const child = spawn(command, { cwd, shell: true, env: filteredVerifyEnv() });
+    const argv = splitVerifyCommand(command);
+    if (argv.length === 0) {
+      resolve({ ok: false, exitCode: -1, stdout: '', stderr: 'Empty command' });
+      return;
+    }
+    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const outCap = cappedOutput(MAX_BASELINE_BYTES);
     const errCap = cappedOutput(MAX_BASELINE_BYTES);
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      try { child.kill(); } catch { /* ignore */ }
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
       const so = outCap.text();
       const se = errCap.text();
       resolve({ ok: false, exitCode: -1, stdout: so, stderr: se + '\n[baseline timeout]' });

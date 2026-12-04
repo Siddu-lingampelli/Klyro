@@ -621,6 +621,15 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
       tokenCache = { lastRef: null, lastSystem: undefined, lastCount: 0 };
       if (c.dropped > 0) emitKlyro({ type: 'context.compacted', ts: Date.now(), sessionId: sessionId ?? 'ephemeral', dropped: c.dropped });
     }
+    // Also compress when transcript exceeds 80% of budget to stay ahead
+    else if (cachedTotalTokens(systemForBudget, transcript) > BUDGET.total * 0.8) {
+      const c = compressTranscript(systemForBudget, transcript, { ...BUDGET, total: Math.floor(BUDGET.total * 0.7) });
+      reqSystem = c.system;
+      reqSuffix = undefined;
+      reqMessages = c.messages;
+      tokenCache = { lastRef: null, lastSystem: undefined, lastCount: 0 };
+      if (c.dropped > 0) emitKlyro({ type: 'context.compacted', ts: Date.now(), sessionId: sessionId ?? 'ephemeral', dropped: c.dropped });
+    }
     const req = {
       model: opts.parentContext?.model ?? opts.model,
       system: reqSystem,

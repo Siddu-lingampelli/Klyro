@@ -633,7 +633,9 @@ export async function runConfig(args: string[]): Promise<number> {
     const editor = process.env.EDITOR || process.env.VISUAL;
     if (editor) {
       const { spawn } = await import('node:child_process');
-      const child = spawn(editor, [p], { stdio: 'inherit', shell: true });
+      // Split editor command into argv for shell:false execution
+      const argv = editor.trim().split(/\s+/);
+      const child = spawn(argv[0]!, [...argv.slice(1), p], { stdio: 'inherit', shell: false });
       const code: number = await new Promise((res) => child.on('close', (c) => res(typeof c === 'number' ? c : 1)));
       return code;
     }

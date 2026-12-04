@@ -5,6 +5,46 @@
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { findBlockedReason, filteredEnv } from './shell-exec.js';
 
+// Split command into argv array for shell:false execution
+function splitVerifyCommand(command: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i];
+    if (escaped) {
+      current += c;
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (c === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (c === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
+      if (current) {
+        result.push(current);
+        current = '';
+      }
+      continue;
+    }
+    current += c;
+  }
+  if (current) result.push(current);
+  return result;
+}
+
 interface Job {
   id: string;
   command: string;
@@ -71,8 +111,11 @@ export function startBackground(command: string, cwd: string): string {
   // Filtered env, same call shape as shell_exec — background children must
   // not inherit secrets from the parent process. Detached on POSIX so
   // killTree can take the whole group (mirrors shell_exec).
-  const proc = spawn(command, {
-    cwd, shell: true, windowsHide: true, env: filteredEnv(),
+  // Use shell:false with argv splitting for security.
+  const argv = splitVerifyCommand(command);
+  if (argv.length === 0) throw new Error('Empty background command');
+  const proc = spawn(argv[0]!, argv.slice(1), {
+    cwd, shell: false, windowsHide: true, env: filteredEnv(),
     ...(process.platform === 'win32' ? {} : { detached: true }),
   });
   const job: Job = { id, command, cwd, proc, output: '', start: Date.now() };

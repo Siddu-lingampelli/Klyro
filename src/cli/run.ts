@@ -18,6 +18,7 @@ import { globalBus } from '../events/bus.js';
 import { run } from '../agent/runtime.js';
 import type { SystemPromptFn } from '../agent/runtime.js';
 import type { Message } from '../agent/message.js';
+import { AuditLog, getDefaultSessionsDir } from '../persistence/audit.js';
 import { builtinRegistry } from '../tools/registry.js';
 import { builtinRules, clonePolicyConfig, PolicyEngine } from '../policy/engine.js';
 import { DenyAllApprovalPrompt } from '../policy/approval.js';
@@ -379,6 +380,14 @@ export async function runOnce(opts: RunCliOptions): Promise<number> {
   // persistence is disabled or the session was never created).
   sessionIdForRetry.id = sessionId ?? 'ephemeral';
 
+  // Level 10 — AuditLog: create if persistence is enabled (uses sessions dir)
+  let auditLog: import('../persistence/audit.js').AuditLog | undefined;
+  if (persistEnabled && store && sessionId) {
+    const { AuditLog, getDefaultSessionsDir } = await import('../persistence/audit.js');
+    const sessionsDir = opts.sessionsDir ?? getDefaultSessionsDir();
+    auditLog = new AuditLog(path.join(sessionsDir, `${sessionId}.jsonl`));
+  }
+
   const ac = new AbortController();
   // Double-Ctrl+C: first press aborts the run; a second press within
   // 1500ms forces process.exit(130) (shouldForceExit owns the predicate).
@@ -479,6 +488,7 @@ export async function runOnce(opts: RunCliOptions): Promise<number> {
       allowedPaths: [path.resolve(opts.cwd), ...(policyConfig.additionalDirs ?? [])],
       verify: verifyOpts,
       persist: store && sessionId ? { store, sessionId } : undefined,
+      audit: auditLog && sessionId ? { log: auditLog, sessionId } : undefined,
       ...(agentBridge ? { agentBridge } : {}),
       ...(parentContext ? { parentContext } : {}),
       onEvent: (ev) => {
