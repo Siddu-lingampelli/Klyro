@@ -36,6 +36,16 @@ describe('buildScopedCommand path validation', () => {
     expect(cmd).toContain('tests/test_a.py');
     expect(buildScopedCommand(cwd, 'pytest -q', ['tests/test_a.py; rm -rf /'])).toBeNull();
   });
+
+  it('rejects whitespace paths (go-test deriving unquoted dirs)', () => {
+    expect(buildScopedCommand(cwd, 'go test ./...', ['my pkg/foo_test.go'])).toBeNull();
+    expect(buildScopedCommand(cwd, 'npm test', ['my dir/a.test.ts'])).toBeNull();
+  });
+
+  it('quotes derived go package dirs', () => {
+    const cmd = buildScopedCommand(cwd, 'go test ./...', ['pkg/foo/foo_test.go']);
+    expect(cmd).toContain('"./pkg/foo"');
+  });
 });
 
 describe('findRelatedTests directory + name matching', () => {

@@ -20,7 +20,7 @@ import { runOnce } from './cli/run.js';
 import { registerSessionCommands } from './cli/session-commands.js';
 import { parsePositiveInt } from './cli/args.js';
 import { runEval } from './cli/eval.js';
-import { runConfig } from './cli/config.js';
+import { runConfig, resolveConfiguredModel } from './cli/config.js';
 import { runDoctor } from './cli/doctor.js';
 import { runCompletion } from './cli/completion.js';
 import { runUpdate } from './cli/update.js';
@@ -258,8 +258,10 @@ async function main(): Promise<void> {
         const target = typeof opts.resume === 'string' ? all.find((r) => r.id.startsWith(opts.resume as string)) ?? all[0] : all[0];
         if (!target) { process.stderr.write('klyro: no session to continue in this cwd (try klyro session list)\n'); process.exit(2); }
         process.stderr.write(`klyro: continuing session ${target.id.slice(0, 8)} — ${target.task}\n`);
-        const model = process.env.KLYRO_MODEL ?? target.config.model;
-        if (!model) { process.stderr.write('klyro: KLYRO_MODEL not set\n'); process.exit(2); }
+        // Session's saved model beats ambient KLYRO_MODEL (same rule as
+        // `session resume`): no silent mid-session model switch.
+        const model = await resolveConfiguredModel(target.cwd, undefined, target.config.model, { fallbackBeforeEnv: true });
+        if (!model) { process.stderr.write('klyro: no model configured — set KLYRO_MODEL or save one with `klyro login`\n'); process.exit(2); }
         const code = await runOnce({ task: target.task, cwd: target.cwd, model, maxSteps: target.config.maxSteps, sessionId: target.id });
         process.exit(code);
       }
@@ -278,10 +280,19 @@ async function main(): Promise<void> {
         const fullPrompt = stdinText ? `${headlessPrompt}\n\n${stdinText}` : headlessPrompt;
         const outputFormat = opts.outputFormat ?? (opts.json ? 'json' : 'text');
         const output = outputFormat === 'json' ? 'json' : outputFormat === 'stream-json' ? 'json' : 'human';
+        // Same single-source resolver as `run`/`agents run`: env, then
+        // saved config (web UI / login). NO invented default — an
+        // unconfigured install exits 2 with guidance instead of calling
+        // gpt-4o-mini against the saved provider and failing 401/404.
+        const headlessModel = await resolveConfiguredModel(process.cwd());
+        if (!headlessModel) {
+          process.stderr.write('klyro: no model configured — set KLYRO_MODEL, pass --model via `klyro run`, or save one with `klyro login`\n');
+          process.exit(2);
+        }
         const code = await runOnce({
           task: fullPrompt,
           cwd: process.cwd(),
-          model: process.env.KLYRO_MODEL ?? 'gpt-4o-mini',
+          model: headlessModel,
           maxTokens: opts.maxTokens,
           temperature: opts.temperature,
           output: output as 'human' | 'json' | 'silent',
@@ -360,9 +371,9 @@ async function main(): Promise<void> {
       resumeSession?: string; verify?: boolean; verifyCommand?: string; verifyMode?: string; maxRepairs?: number; persist?: boolean; requireVerify?: boolean;
       agent?: string; maxDepth?: number; bare?: boolean; autoAnswer?: string;
     }) => {
-      const model = opts.model ?? process.env.KLYRO_MODEL;
+      const model = await resolveConfiguredModel(process.cwd(), opts.model);
       if (!model) {
-        process.stderr.write('klyro: KLYRO_MODEL is not set (or pass --model)\n');
+        process.stderr.write('klyro: no model configured — pass --model, set KLYRO_MODEL, or save one with `klyro login` / web API settings\n');
         process.exit(2);
       }
       const output = (opts.output ?? 'human') as 'human' | 'json' | 'silent';
@@ -692,9 +703,11 @@ async function main(): Promise<void> {
         process.stderr.write('klyro: agents run requires a task (usage: klyro agents run <name> <task...>)\n');
         process.exit(2);
       }
-      const model = process.env.KLYRO_MODEL;
+      const model = await resolveConfiguredModel(process.cwd());
       if (!model) {
-        process.stderr.write('klyro: KLYRO_MODEL is not set (or pass --model via klyro run)\n');
+        // NOTE: `agents run` has no --model option (by design — model
+        // comes from env/config). Point at the remedies that exist here.
+        process.stderr.write('klyro: no model configured — set KLYRO_MODEL, or save one with `klyro login` (or the web UI API settings)\n');
         process.exit(2);
       }
       const code = await runOnce({ task, cwd: process.cwd(), model, agent: agentName });
@@ -769,6 +782,25 @@ async function main(): Promise<void> {
   program.command('benchmark').description('Run benchmark (10.5)').action(async () => {
     const { runHarness } = await import('./eval/harness.js'); const summary = await runHarness([]); process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
   });
+
+  // Web UI — browser chat on localhost (no terminal). A per-boot token is
+  // generated and printed in the URL; opening that URL "just works" (the
+  // page stores the token). `we` is a deliberate alias: the root `[prompt]`
+  // argument means a typo like `klyro we` would otherwise become a headless
+  // prompt and fail with a confusing "KLYRO_API_KEY is not set".
+  const webShared = (cmd: ReturnType<typeof program.command>) =>
+    cmd
+      .description('Open the browser chat UI (localhost; prints the token URL)')
+      .option('--port <n>', 'Port to listen on (default: ephemeral)', (v) => parsePositiveInt('--port', v))
+      .option('--token <t>', 'Pin a specific session token (default: generated per boot)', (v: string) => v)
+      .action(async (opts: { port?: number; token?: string }) => {
+        const { runWeb } = await import('./cli/web.js');
+        process.exit(await runWeb({ port: opts.port, token: opts.token }));
+      });
+  const webCmd = webShared(program.command('web'));
+  const weCmd = webShared(program.command('we'));
+  void webCmd;
+  void weCmd;
 
   await program.parseAsync(process.argv);
 }

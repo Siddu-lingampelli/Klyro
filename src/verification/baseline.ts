@@ -10,6 +10,8 @@ import * as crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { primaryVerifyCommand, filteredVerifyEnv } from './registry.js';
 import { cappedOutput } from '../shared/output-cap.js';
+import { spawnCommandString, killCommandTree } from '../shared/spawn-command.js';
+import { findDangerousVerifyReason } from './engine.js';
 
 export interface BaselineResult {
   head: string;
@@ -26,7 +28,7 @@ async function gitHead(cwd: string): Promise<string> {
     // S2: verify commands run with filtered env; servers needing keys must use explicit config.
     const child = spawn('git', ['rev-parse', 'HEAD'], { cwd, shell: false, env: filteredVerifyEnv() });
     let out = '';
-    child.stdout.on('data', (b: Buffer) => { out += b.toString(); });
+    child.stdout?.on('data', (b: Buffer) => { out += b.toString(); });
     child.on('close', () => resolve(out.trim() || 'no-head'));
     child.on('error', () => resolve('no-head'));
   });
@@ -84,69 +86,48 @@ export async function runBaseline(cwd: string, command?: string, timeoutMs = 90_
   return baseline;
 }
 
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+// Baseline commands run via spawnCommandString (cmd.exe / sh -c).
+// SECURITY: the baseline command derives from package.json scripts /
+// project config (repo-controlled input) and runs at session start,
+// before any approval — so it must pass the SAME dangerous-pattern
+// denylist the engine applies (findDangerousVerifyReason). Without it,
+// a cloned repo's "test": "npm test && rm -rf /" would execute silently.
 
 const MAX_BASELINE_BYTES = 256 * 1024;
 function runCmd(cwd: string, command: string, timeoutMs: number): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     // S2: verify commands run with filtered env; servers needing keys must use explicit config.
-    const argv = splitVerifyCommand(command);
-    if (argv.length === 0) {
+    if (!command.trim()) {
       resolve({ ok: false, exitCode: -1, stdout: '', stderr: 'Empty command' });
       return;
     }
-    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const blockedReason = findDangerousVerifyReason(command);
+    if (blockedReason) {
+      resolve({ ok: false, exitCode: -1, stdout: '', stderr: `Command blocked: ${blockedReason}` });
+      return;
+    }
+    // spawnCommandString can throw (Windows quote validation) — resolve
+    // the blocked shape instead of rejecting the baseline promise.
+    let child;
+    try {
+      child = spawnCommandString(command, { cwd, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (err) {
+      resolve({ ok: false, exitCode: -1, stdout: '', stderr: `Command blocked: ${err instanceof Error ? err.message : String(err)}` });
+      return;
+    }
     const outCap = cappedOutput(MAX_BASELINE_BYTES);
     const errCap = cappedOutput(MAX_BASELINE_BYTES);
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      killCommandTree(child);
       const so = outCap.text();
       const se = errCap.text();
       resolve({ ok: false, exitCode: -1, stdout: so, stderr: se + '\n[baseline timeout]' });
     }, timeoutMs);
-    child.stdout.on('data', (b: Buffer) => outCap.push(b));
-    child.stderr.on('data', (b: Buffer) => errCap.push(b));
+    child.stdout?.on('data', (b: Buffer) => outCap.push(b));
+    child.stderr?.on('data', (b: Buffer) => errCap.push(b));
     child.on('close', (code) => {
       if (done) return;
       done = true;

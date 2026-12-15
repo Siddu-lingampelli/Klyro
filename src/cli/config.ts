@@ -70,6 +70,52 @@ export interface ResolvedProviderEntry {
 }
 
 /**
+ * Resolve the effective model id with the SAME precedence as the provider
+ * chain: explicit flag > KLYRO_MODEL env > merged config (model /
+ * model.default) > undefined. Alias resolution is the caller's job
+ * (runOnce applies resolveModelAlias once). Single source of truth so
+ * `klyro run`, `agents run`, and `session resume` can't drift — previously
+ * each checked only env/flags and failed with "KLYRO_MODEL is not set"
+ * even when ~/.klyro/settings.json had a model saved (e.g. via web UI).
+ */
+export async function resolveConfiguredModel(
+  cwd = process.cwd(),
+  flagModel?: string,
+  fallback?: string,
+  opts: { fallbackBeforeEnv?: boolean } = {},
+): Promise<string | undefined> {
+  if (typeof flagModel === 'string' && flagModel) return flagModel;
+  // Session resume passes the session's saved model as `fallback` with
+  // fallbackBeforeEnv: the session must continue on the model it was
+  // created with, even when the shell exports a different KLYRO_MODEL.
+  if (opts.fallbackBeforeEnv && typeof fallback === 'string' && fallback) return fallback;
+  if (process.env.KLYRO_MODEL) return process.env.KLYRO_MODEL;
+  try {
+    const merged = await loadMergedConfig(cwd, {});
+    // merged values are untrusted (hand-edited settings.json) — never cast a
+    // non-string through as a model id.
+    // NOTE: loadMergedConfig nests flat 'model.default' keys into
+    // merged.model.default (setByPath), so merged['model.default'] is
+    // always undefined on a merged config — read the NESTED path.
+    const nestedDefault = getByPath(merged, 'model.default');
+    const m =
+      (typeof merged.model === 'string' && merged.model ? merged.model : undefined) ??
+      (typeof nestedDefault === 'string' && nestedDefault ? nestedDefault : undefined) ??
+      (typeof merged['model.default'] === 'string' && merged['model.default'] ? (merged['model.default'] as string) : undefined);
+    if (m) return m;
+  } catch (err) {
+    // Do NOT silently fall through: a malformed settings file must be
+    // surfaced (resolveProviderChain hard-errors on the same input), or
+    // the user debugs "no model configured" while the real problem is a
+    // broken .klyro/settings.json. Warn accessibly, then fall through.
+    process.stderr.write(
+      `klyro: warning: could not load config (${err instanceof Error ? err.message : String(err)}) — falling back${fallback ? ' to the session model' : ''}\n`,
+    );
+  }
+  return typeof fallback === 'string' && fallback ? fallback : undefined;
+}
+
+/**
  * Build the ordered provider chain: primary (existing precedence:
  * flags > env > merged config > defaults) followed by `providers.failover`
  * entries. `apiKeyEnv` names an env var resolved at build time; entries

@@ -2,48 +2,9 @@
  * 4.3 — Background shell: shell(run_in_background), bash_output, kill_shell, /jobs
  */
 
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import { findBlockedReason, filteredEnv } from './shell-exec.js';
-
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+import { spawnCommandString, spawnArgv, killCommandTree } from '../../shared/spawn-command.js';
 
 interface Job {
   id: string;
@@ -60,24 +21,9 @@ let counter = 0;
 const MAX_JOBS = 5;
 const JOB_TTL_MS = 10 * 60 * 1000;
 
-/** Tree-kill: proc.kill() alone leaves grandchildren behind (shell:true). */
+/** Tree-kill: proc.kill() alone leaves grandchildren behind. */
 function killTree(proc: ChildProcess): void {
-  try {
-    if (process.platform === 'win32') {
-      if (proc.pid !== undefined) {
-        spawnSync('taskkill', ['/F', '/T', '/PID', String(proc.pid)], { windowsHide: true });
-      }
-    } else if (proc.pid !== undefined) {
-      // Detached group kill when we own the group, else single kill.
-      try {
-        process.kill(-proc.pid, 'SIGKILL');
-      } catch {
-        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-      }
-    } else {
-      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-    }
-  } catch { /* ignore */ }
+  killCommandTree(proc);
 }
 
 function watchJob(job: Job): void {
@@ -104,20 +50,14 @@ function pruneJobs(): void {
 export function startBackground(command: string, cwd: string): string {
   pruneJobs();
   if (jobs.size >= MAX_JOBS) throw new Error(`Too many background jobs (max ${MAX_JOBS}) — kill one with /jobs`);
-  // Same destructive-pattern gate as shell_exec (spawn is shell:true here too).
+  // Same destructive-pattern gate as shell_exec.
   const blocked = findBlockedReason(command);
   if (blocked) throw new Error(`Command blocked: ${blocked}`);
   const id = `job-${++counter}-${Date.now().toString(36)}`;
   // Filtered env, same call shape as shell_exec — background children must
-  // not inherit secrets from the parent process. Detached on POSIX so
-  // killTree can take the whole group (mirrors shell_exec).
-  // Use shell:false with argv splitting for security.
-  const argv = splitVerifyCommand(command);
-  if (argv.length === 0) throw new Error('Empty background command');
-  const proc = spawn(argv[0]!, argv.slice(1), {
-    cwd, shell: false, windowsHide: true, env: filteredEnv(),
-    ...(process.platform === 'win32' ? {} : { detached: true }),
-  });
+  // not inherit secrets from the parent process.
+  if (!command.trim()) throw new Error('Empty background command');
+  const proc = spawnCommandString(command, { cwd, windowsHide: true, env: filteredEnv() });
   const job: Job = { id, command, cwd, proc, output: '', start: Date.now() };
   jobs.set(id, job);
   proc.stdout?.on('data', (b: Buffer) => { job.output += b.toString(); if (job.output.length > 1_000_000) job.output = job.output.slice(-1_000_000); });
@@ -136,7 +76,7 @@ export function startBackgroundArgv(argv: string[], cwd: string): string {
   if (argv.length === 0) throw new Error('startBackgroundArgv requires argv');
   const id = `job-${++counter}-${Date.now().toString(36)}`;
   // Filtered env, same call shape as shell_exec (see startBackground).
-  const proc = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, windowsHide: true, env: filteredEnv() });
+  const proc = spawnArgv(argv, { cwd, env: filteredEnv() });
   const job: Job = { id, command: argv.join(' '), cwd, proc, output: '', start: Date.now() };
   jobs.set(id, job);
   proc.stdout?.on('data', (b: Buffer) => { job.output += b.toString(); if (job.output.length > 1_000_000) job.output = job.output.slice(-1_000_000); });

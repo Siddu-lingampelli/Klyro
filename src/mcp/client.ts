@@ -8,8 +8,9 @@
  * failures and server errors surface as typed `McpError`s — never throws
  * raw across the boundary.
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import type { McpServerSpec } from './config.js';
+import { spawnArgv, killCommandTree } from '../shared/spawn-command.js';
 
 export interface McpToolDef {
   name: string;
@@ -105,14 +106,22 @@ export class McpClient implements McpClientLike {
     await new Promise<void>((resolve, reject) => {
       let child: ChildProcess;
       try {
-        child = spawn(command, this.spec.args ?? [], {
+        // spawnArgv (not bare spawn): Windows .cmd shims (npx-based MCP
+        // servers are the common case) need the cmd /c wrapper.
+        child = spawnArgv([command, ...(this.spec.args ?? [])], {
           stdio: ['pipe', 'pipe', 'pipe'],
           env: { ...process.env, ...(this.spec.env ?? {}) },
-          shell: false,
-          windowsHide: true,
         });
       } catch (err) {
-        reject(new McpError(`mcp server "${this.name}" spawn failed: ${err instanceof Error ? err.message : String(err)}`, 'SPAWN_FAILED'));
+        // spawnArgv's quoteWinArg rejection is a load-bearing safety
+        // throw (Windows cmd injection guard). Surface a CLEAN message —
+        // never echo the offending arg content (could contain secrets
+        // from the spec) — but keep the actionable hint.
+        const msg = err instanceof Error ? err.message : String(err);
+        const safeMsg = /embedded double-quote/.test(msg)
+          ? 'an argument contains a double-quote, which cannot be represented safely on Windows cmd.exe — pass it via env var, file, or stdin instead'
+          : 'spawn refused';
+        reject(new McpError(`mcp server "${this.name}" spawn failed: ${safeMsg}`, 'SPAWN_FAILED'));
         return;
       }
       this.child = child;
@@ -247,12 +256,7 @@ export class McpClient implements McpClientLike {
     // Already reaped — no escalation timer needed.
     if (child.exitCode !== null || child.signalCode !== null) return;
     if (process.platform === 'win32') {
-      try {
-        if (child.pid !== undefined) {
-          execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-        }
-      } catch { /* ignore — fall through to kill() */ }
-      try { child.kill(); } catch { /* ignore */ }
+      killCommandTree(child);
       return;
     }
     try { child.kill('SIGTERM'); } catch { /* already gone */ }

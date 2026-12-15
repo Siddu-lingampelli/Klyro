@@ -7,7 +7,9 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { filteredVerifyEnv } from './registry.js';
+import { spawnCommandString, spawnArgv, killCommandTree } from '../shared/spawn-command.js';
 import { cappedOutput } from '../shared/output-cap.js';
+import { findDangerousVerifyReason } from './engine.js';
 
 export function findRelatedTests(cwd: string, editedFiles: string[]): string[] {
   if (editedFiles.length === 0) return [];
@@ -56,10 +58,19 @@ export function findRelatedTests(cwd: string, editedFiles: string[]): string[] {
   return [...related];
 }
 
-const UNSAFE_SCOPED_RE = /["$`;&|()]/;
+// Scoped commands run through a real shell now (cmd.exe / sh -c), so the
+// bare-quote set is NOT enough: on Windows cmd, %VAR% expands EVEN inside
+// double quotes, and !VAR! does delayed expansion. Reject %, ^, ! too —
+// a crafted filename like %COMSPEC%_evil.test.ts must never interpolate.
+const UNSAFE_SCOPED_RE = /["$`;&|()%\^!]/;
 
 function isSafeScopedPath(cwd: string, f: string): boolean {
   if (UNSAFE_SCOPED_RE.test(f)) return false;
+  // Whitespace: paths are interpolated inside double quotes for npm/pytest
+  // (safe), but the go-test branch derives ./<dir> tokens — unquoted there,
+  // a space would split one package dir into two args. Reject whitespace
+  // outright; callers fall back to the full suite.
+  if (/\s/.test(f)) return false;
   if (f.includes('\n') || f.includes('\r') || f.includes('\0')) return false;
   const rel = path.relative(path.resolve(cwd), path.resolve(cwd, f));
   if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) return false;
@@ -104,7 +115,11 @@ export function buildScopedCommand(cwd: string, baseCommand: string, relatedTest
     const seen = new Set<string>();
     for (const f of safe) {
       const d = path.dirname(f);
-      const pkg = d === '.' ? '.' : `./${d.split(path.sep).join('/')}`;
+      // isSafeScopedPath already rejects whitespace, so the derived
+      // ./<dir> token is a single shell word; quote it anyway (defence
+      // in depth) so a future validator change can't reintroduce splits.
+      const rawPkg = d === '.' ? '.' : `./${d.split(path.sep).join('/')}`;
+      const pkg = `"${rawPkg}"`;
       if (!seen.has(pkg)) { seen.add(pkg); dirs.push(pkg); }
       if (dirs.length >= 10) break;
     }
@@ -118,69 +133,43 @@ export function buildScopedCommand(cwd: string, baseCommand: string, relatedTest
   return null;
 }
 
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+// Scoped verify commands run via spawnCommandString.
 
 const MAX_SCOPED_BYTES = 256 * 1024;
 export async function runScopedVerify(cwd: string, command: string, timeoutMs = 45_000): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     // S2: verify commands run with filtered env; servers needing keys must use explicit config.
-    const argv = splitVerifyCommand(command);
-    if (argv.length === 0) {
+    if (!command.trim()) {
       resolve({ ok: false, exitCode: -1, stdout: '', stderr: 'Empty command' });
       return;
     }
-    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    // Same denylist as engine/baseline: the scoped command is derived
+    // from the repo's verify config + interpolated paths — gate it.
+    const blockedReason = findDangerousVerifyReason(command);
+    if (blockedReason) {
+      resolve({ ok: false, exitCode: -1, stdout: '', stderr: `Command blocked: ${blockedReason}` });
+      return;
+    }
+    let child;
+    try {
+      child = spawnCommandString(command, { cwd, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch (err) {
+      resolve({ ok: false, exitCode: -1, stdout: '', stderr: String(err instanceof Error ? err.message : err) });
+      return;
+    }
     const outCap = cappedOutput(MAX_SCOPED_BYTES);
     const errCap = cappedOutput(MAX_SCOPED_BYTES);
     let done = false;
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      killCommandTree(child);
       const so = outCap.text();
       const se = errCap.text();
       resolve({ ok: false, exitCode: -1, stdout: so, stderr: se + '\n[scoped timeout]' });
     }, timeoutMs);
-    child.stdout.on('data', (b: Buffer) => outCap.push(b));
-    child.stderr.on('data', (b: Buffer) => errCap.push(b));
+    child.stdout?.on('data', (b: Buffer) => outCap.push(b));
+    child.stderr?.on('data', (b: Buffer) => errCap.push(b));
     child.on('close', (code) => {
       if (done) return;
       done = true;
@@ -215,9 +204,14 @@ export async function syntaxCheck(cwd: string, file: string): Promise<{ ok: bool
       if (ext === '.ts') {
         const ok = await new Promise<boolean>((resolve) => {
           // S2: verify commands run with filtered env; servers needing keys must use explicit config.
-          const child = spawn('npx', ['tsc', '--noEmit', '--skipLibCheck', full], { cwd, shell: false, env: filteredVerifyEnv() });
+          // spawnArgv THROWS on Windows when a path arg contains '"' —
+          // resolve(false) instead of rejecting the whole syntaxCheck.
+          let child;
+          try {
+            child = spawnArgv(['npx', 'tsc', '--noEmit', '--skipLibCheck', full], { cwd, env: filteredVerifyEnv() });
+          } catch { resolve(false); return; }
           let done = false;
-          const t = setTimeout(() => { if (!done) { done = true; try { child.kill(); } catch { /* ignore — best-effort kill */ } resolve(false); } }, 10_000);
+          const t = setTimeout(() => { if (!done) { done = true; killCommandTree(child); resolve(false); } }, 10_000);
           child.on('close', (code) => { if (done) return; done = true; clearTimeout(t); resolve(code === 0); });
           child.on('error', () => { if (done) return; done = true; clearTimeout(t); resolve(false); });
         });
@@ -228,7 +222,7 @@ export async function syntaxCheck(cwd: string, file: string): Promise<{ ok: bool
         // S2: verify commands run with filtered env; servers needing keys must use explicit config.
         const child = spawn(process.execPath, ['--check', full], { cwd, shell: false, env: filteredVerifyEnv() });
         let done = false;
-        const t = setTimeout(() => { if (!done) { done = true; try { child.kill(); } catch { /* ignore — best-effort kill */ } resolve(false); } }, 5000);
+        const t = setTimeout(() => { if (!done) { done = true; killCommandTree(child); resolve(false); } }, 5000);
         child.on('close', (code) => { if (done) return; done = true; clearTimeout(t); resolve(code === 0); });
         child.on('error', () => { if (done) return; done = true; clearTimeout(t); resolve(false); });
       });
@@ -244,7 +238,7 @@ export async function syntaxCheck(cwd: string, file: string): Promise<{ ok: bool
       // S2: verify commands run with filtered env; servers needing keys must use explicit config.
       const child = spawn('python', ['-m', 'py_compile', full], { cwd, shell: false, env: filteredVerifyEnv() });
       let done = false;
-      const t = setTimeout(() => { if (!done) { done = true; try { child.kill(); } catch { /* ignore — best-effort kill */ } resolve(false); } }, 5000);
+      const t = setTimeout(() => { if (!done) { done = true; killCommandTree(child); resolve(false); } }, 5000);
       child.on('close', (code) => { if (done) return; done = true; clearTimeout(t); resolve(code === 0); });
       // A missing interpreter must not read as "syntax OK" — that false
       // negative lets broken files pass scoped verification.

@@ -28,53 +28,13 @@
  * stdin (`{ event, tool, input, sessionId, ... }`).
  */
 
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { stripBom } from '../shared/json.js';
-
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+import { spawnCommandString, killCommandTree } from '../shared/spawn-command.js';
 
 export const HookEventSchema = z.enum(['preToolUse', 'postToolUse', 'sessionStart', 'sessionEnd', 'stop']);
 export type HookEvent = z.infer<typeof HookEventSchema>;
@@ -389,16 +349,16 @@ export function runHook(hook: Hook, ctx: HookContext, stdinJson?: unknown): Prom
     } catch {
       payload = '{}';
     }
-    const argv = splitVerifyCommand(hook.command);
-      let child;
-      if (argv.length === 0) {
+    let child;
+      if (!hook.command.trim()) {
         resolve({ ok: false, exitCode: -1, stdout: '', stderr: 'Empty hook command' });
         return;
       }
       try {
-        child = spawn(argv[0]!, argv.slice(1), {
+        // Real shell semantics (cmd.exe / sh -c): hooks are repo/user
+        // config, quoted paths and `node -e "..."` must work on Windows.
+        child = spawnCommandString(hook.command, {
           cwd: process.cwd(),
-          shell: false,
           windowsHide: true,
           timeout: timeoutMs,
           env,
@@ -410,6 +370,26 @@ export function runHook(hook: Hook, ctx: HookContext, stdinJson?: unknown): Prom
       }
     let stdout = '';
     let stderr = '';
+    // Wall-clock guard: spawn's timeout only kills the wrapper on Windows;
+    // a hook script spawning a daemon holding stdio stalls 'close' (and
+    // the whole agent run) forever. Race a tree-kill timer.
+    let settled = false;
+    const finishHook = (result: HookResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wallTimer);
+      resolve(result);
+    };
+    const wallTimer = setTimeout(() => {
+      killCommandTree(child);
+      finishHook({
+        ok: false,
+        exitCode: -1,
+        stdout: stdout.slice(0, MAX_HOOK_OUTPUT_CHARS),
+        stderr: (stderr.slice(0, MAX_HOOK_OUTPUT_CHARS) + '\n[hook timeout]').slice(0, MAX_HOOK_OUTPUT_CHARS),
+      });
+    }, timeoutMs + 1000);
+    wallTimer.unref?.();
     child.stdout?.on('data', (d: Buffer | string) => {
       stdout += d.toString();
       if (stdout.length > MAX_HOOK_OUTPUT_CHARS * 2) stdout = stdout.slice(0, MAX_HOOK_OUTPUT_CHARS * 2);
@@ -419,12 +399,12 @@ export function runHook(hook: Hook, ctx: HookContext, stdinJson?: unknown): Prom
       if (stderr.length > MAX_HOOK_OUTPUT_CHARS * 2) stderr = stderr.slice(0, MAX_HOOK_OUTPUT_CHARS * 2);
     });
     child.on('error', (err) => {
-      resolve({ ok: false, exitCode: -1, stdout: stdout.slice(0, MAX_HOOK_OUTPUT_CHARS), stderr: String(err.message ?? err).slice(0, MAX_HOOK_OUTPUT_CHARS) });
+      finishHook({ ok: false, exitCode: -1, stdout: stdout.slice(0, MAX_HOOK_OUTPUT_CHARS), stderr: String(err.message ?? err).slice(0, MAX_HOOK_OUTPUT_CHARS) });
     });
     child.on('close', (code) => {
       const exitCode = typeof code === 'number' ? code : -1;
       const out = stdout.slice(0, MAX_HOOK_OUTPUT_CHARS);
-      resolve({
+      finishHook({
         ok: exitCode === 0,
         exitCode,
         stdout: out,

@@ -1,0 +1,14 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "overused-font",
+        "value": "inter",
+        "createdAt": "2026-12-15T09:09:23.418Z",
+        "reason": "user explicitly requested DeepSeek-style clone; Inter-led system sans stack matches the reference product's plain sans UI"
+      }
+    ]
+  }
+}

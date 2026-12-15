@@ -18,7 +18,6 @@ import { globalBus } from '../events/bus.js';
 import { run } from '../agent/runtime.js';
 import type { SystemPromptFn } from '../agent/runtime.js';
 import type { Message } from '../agent/message.js';
-import { AuditLog, getDefaultSessionsDir } from '../persistence/audit.js';
 import { builtinRegistry } from '../tools/registry.js';
 import { builtinRules, clonePolicyConfig, PolicyEngine } from '../policy/engine.js';
 import { DenyAllApprovalPrompt } from '../policy/approval.js';
@@ -383,7 +382,8 @@ export async function runOnce(opts: RunCliOptions): Promise<number> {
   // Level 10 — AuditLog: create if persistence is enabled (uses sessions dir)
   let auditLog: import('../persistence/audit.js').AuditLog | undefined;
   if (persistEnabled && store && sessionId) {
-    const { AuditLog, getDefaultSessionsDir } = await import('../persistence/audit.js');
+    const { AuditLog } = await import('../persistence/audit.js');
+    const { getDefaultSessionsDir } = await import('../persistence/session.js');
     const sessionsDir = opts.sessionsDir ?? getDefaultSessionsDir();
     auditLog = new AuditLog(path.join(sessionsDir, `${sessionId}.jsonl`));
   }
