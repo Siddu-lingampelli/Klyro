@@ -60,9 +60,12 @@ describe('PolicyEngine', () => {
     expect(d.action).toBe('deny');
   });
 
-  it('denies write_file with absolute path', async () => {
+  it('denies write_file with absolute path outside cwd', async () => {
     const e = new PolicyEngine(builtinRules(), DEFAULT_POLICY_CONFIG);
-    const d = await e.evaluate({ name: 'write_file', input: { path: 'C:/Windows/System32/x' } }, { cwd, nonInteractive: false });
+    // Platform-native absolute path outside cwd: on POSIX a 'C:/...' is a
+    // RELATIVE path (no drive exists), so the deny must use the host shape.
+    const outside = process.platform === 'win32' ? 'C:\\Windows\\System32\\x' : '/etc/klyro-escape-test/x';
+    const d = await e.evaluate({ name: 'write_file', input: { path: outside } }, { cwd, nonInteractive: false });
     expect(d.action).toBe('deny');
   });
 

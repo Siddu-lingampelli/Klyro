@@ -158,12 +158,30 @@ describe('klyro web server', () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  async function boot(script: StreamEvent[][], onApproveNeeded?: (ev: SseEvent) => Promise<void>, token: string | false = false): Promise<void> {
+  // The built UI (web/index.html bundle) is gitignored build output, so a
+  // fresh clone/CI runner has no web/ dir until `npm run build:web`. These
+  // tests assert against the real bundle when present (dev machines) and a
+  // fixture root when absent (CI) — either way the serving path is exercised.
+  const fixtureRoot = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'klyro-web-root-'));
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>Klyro</title><script src="/assets/index-fixture.js"></script>', 'utf-8');
+    fs.writeFileSync(path.join(dir, 'assets', 'index-fixture.js'), '/* klyro web fixture bundle */', 'utf-8');
+    return dir;
+  };
+  const defaultWebRootExists = (): boolean =>
+    fs.existsSync(path.join(process.cwd(), 'web', 'index.html')) ||
+    fs.existsSync(path.join(process.cwd(), 'dist', 'web', 'index.html'));
+  const webRootFor = (opts?: { forceFixture?: boolean }): string | undefined =>
+    opts?.forceFixture || !defaultWebRootExists() ? fixtureRoot() : undefined;
+
+  async function boot(script: StreamEvent[][], onApproveNeeded?: (ev: SseEvent) => Promise<void>, token: string | false = false, webRoot?: string): Promise<void> {
     handle = await startWebServer({
       cwd: workCwd,
       store: new SessionStore(sessionsDir),
       buildAdapter: () => scriptedAdapter(script),
       token,
+      ...(webRoot ? { webRoot } : {}),
     });
     void onApproveNeeded;
   }
@@ -171,7 +189,7 @@ describe('klyro web server', () => {
   const H = () => (handle.token ? { 'x-klyro-token': handle.token } : {});
 
   it('opens normally with no token when explicitly disabled, and serves health/settings', async () => {
-    await boot([textReply('hi')], undefined, false);
+    await boot([textReply('hi')], undefined, false, webRootFor());
     expect(handle.token).toBe('');
     expect(handle.url).not.toContain('?t=');
 
@@ -229,6 +247,7 @@ describe('klyro web server', () => {
       store: new SessionStore(sessionsDir),
       buildAdapter: () => scriptedAdapter([textReply('hi')]),
       token: 'test-token-123',
+      ...(webRootFor() ? { webRoot: webRootFor() } : {}),
     });
     expect(handle.url).toContain('?t=test-token-123');
 
@@ -252,6 +271,7 @@ describe('klyro web server', () => {
       store: new SessionStore(sessionsDir),
       buildAdapter: () => scriptedAdapter([textReply('hi')]),
       token: 'test-token-456',
+      ...(webRootFor() ? { webRoot: webRootFor() } : {}),
     });
     // /assets/* are EXEMPT from the gate (browser script/link fetches
     // can't carry the header; the bundle holds no secrets). A missing

@@ -1,4 +1,21 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { defineConfig } from 'vitest/config';
+
+// Hermetic HOME for every test file: without this, tests read the developer's
+// real ~/.klyro (saved model, update cache, keychain fallback file) and pass
+// locally while failing on a clean CI runner — and vice-versa. Point the
+// config/credential resolution soft-envs at a throwaway dir here, on top of
+// whatever HOME the machine has.
+const hermeticHome = fs.mkdtempSync(path.join(os.tmpdir(), 'klyro-test-home-'));
+process.env.KLYRO_CONFIG_DIR = path.join(hermeticHome, '.klyro');
+process.env.KLYRO_CONFIG = path.join(hermeticHome, '.klyro', 'settings.json');
+process.env.KLYRO_CREDENTIALS_FILE = path.join(hermeticHome, '.klyro', 'credentials.json');
+process.env.KLYRO_UPDATE_CACHE = path.join(hermeticHome, '.klyro', 'update-cache.json');
+// The update gate is fail-closed in CI (never phone home); tests that stub
+// fetch exercise the real path, so opt them IN explicitly.
+process.env.KLYRO_UPDATE_CHECK = '1';
 
 export default defineConfig({
   test: {

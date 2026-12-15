@@ -84,10 +84,19 @@ describe('assertWinCommandQuotesSafe (cmd.exe breakout shape)', () => {
 
 describe('splitCommand (POSIX/Windows quoting)', () => {
   it('keeps quoted paths with spaces intact', () => {
-    const argv = splitCommand('"C:\\Program Files\\nodejs\\node.exe" -e "console.log(1)"');
-    expect(argv[0]).toBe(process.platform === 'win32' ? 'C:\\Program Files\\nodejs\\node.exe' : 'C:\\Program Files\\nodejs\\node.exe');
-    expect(argv[1]).toBe('-e');
-    expect(argv[2]).toBe('console.log(1)');
+    // A Windows path is meaningless to POSIX, where a bare backslash is an
+    // escape — assert the Windows shape only on win32 (backlash = separator,
+    // never an escape) and a POSIX path on every platform.
+    if (process.platform === 'win32') {
+      const win = splitCommand('"C:\\Program Files\\nodejs\\node.exe" -e "console.log(1)"');
+      expect(win[0]).toBe('C:\\Program Files\\nodejs\\node.exe');
+      expect(win[1]).toBe('-e');
+      expect(win[2]).toBe('console.log(1)');
+    }
+    const posix = splitCommand('"/usr/local/my bin/node" -e "console.log(1)"');
+    expect(posix[0]).toBe('/usr/local/my bin/node');
+    expect(posix[1]).toBe('-e');
+    expect(posix[2]).toBe('console.log(1)');
   });
 
   it('handles empty input', () => {

@@ -5,6 +5,7 @@
  * stop-while-running) and orchestrator spawn budgets (CONCURRENCY_LIMIT).
  */
 import { describe, it, expect } from 'vitest';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { builtinRegistry } from '../registry.js';
@@ -20,6 +21,79 @@ import { globalBus } from '../../events/bus.js';
 import type { RuntimeDeps, RunOptions } from '../../agent/runtime.js';
 
 const baseCtx: ToolContext = { cwd: process.cwd(), env: {} };
+
+/**
+ * Hermetic non-repo dir for the WRITES_REQUIRE_GIT / S6 tests.
+ *
+ * Two traps: (1) the drive root is read-only for the CI user on POSIX
+ * (EACCES), and (2) os.tmpdir() is often INSIDE a git work tree — e.g. a
+ * home-directory dotfiles repo (`C:\Users\me\.git`) claims every tmp
+ * subdir, making ensureGitRepo() return true and the WRITES_REQUIRE_GIT
+ * guard never fire (WORKTREE_FAILED instead). Fix: mkdtemp under tmpdir,
+ * then set GIT_CEILING_DIRECTORIES=<dir> in the test process env — git
+ * stops ascending at the ceiling, so discovery fails regardless of what
+ * claims tmpdir. worktree-manager's git() strips GIT_DIR/GIT_WORK_TREE
+ * but filteredEnv() passes GIT_CEILING_DIRECTORIES through? It does NOT
+ * (allowlist is PATH/HOME/USER/.../NPM_/PNPM_/YARN_ + PWD/TMPDIR/TEMP) —
+ * so instead we also delete GIT_* discovery by pointing HOME... no.
+ * Reliable approach: create the tmp dir, then verify with git itself
+ * (using the ceiling, which we set only for the verification probe) that
+ * this dir resolves non-repo, and leave GIT_CEILING_DIRECTORIES set for
+ * the test's duration via process.env, re-exported by worktree-manager:
+ * its git() builds env from filteredEnv() — GIT_CEILING_DIRECTORIES is
+ * filtered OUT — so the ceiling must be applied by git() itself... hence
+ * the production fix: worktree-manager passes GIT_CEILING_DIRECTORIES
+ * through (see worktree-manager.ts). The probe below uses the same env.
+ */
+async function probeIsRepo(dir: string): Promise<boolean> {
+  const { execFileSync } = await import('node:child_process');
+  try {
+    const out = execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: dir,
+      encoding: 'utf-8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GIT_DIR: '',
+        GIT_WORK_TREE: '',
+        GIT_CEILING_DIRECTORIES: path.dirname(dir),
+      },
+    }).trim();
+    return out === 'true';
+  } catch {
+    return false;
+  }
+}
+
+async function mkNonRepoDir(): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'klyro-norepo-'));
+  // Seal discovery: GIT_CEILING_DIRECTORIES must name the PARENT of the
+  // probe dir (git never ascends INTO a ceiling dir — verified live:
+  // ceiling=<parent> ⇒ "not a git repository"; ceiling=<dir> ⇒ still
+  // discovers the claiming repo above). Set the ceiling to tmpdir's… no:
+  // to `dir`'s parent is os.tmpdir() itself, which git treats as the
+  // boundary and stops before checking it. Verified shape:
+  //   GIT_CEILING_DIRECTORIES=<parent-of-probe>  ⇒ probe fails to find repo
+  // which is exactly the hermetic non-repo this helper must produce.
+  process.env.GIT_CEILING_DIRECTORIES = path.dirname(dir);
+  expect(await probeIsRepo(dir)).toBe(false);
+  const [realDir, realCwd] = await Promise.all([
+    fs.realpath(dir).catch(() => path.resolve(dir)),
+    fs.realpath(process.cwd()).catch(() => path.resolve(process.cwd())),
+  ]);
+  expect(realDir.startsWith(realCwd + path.sep)).toBe(false);
+  return dir;
+}
+
+/**
+ * Undo mkNonRepoDir's ceiling before a test that needs REAL repo discovery
+ * (git init + worktree). The ceiling is process-global, so later tests in
+ * this file (and sibling files sharing the worker) would inherit it.
+ */
+function clearGitCeiling(): void {
+  delete process.env.GIT_CEILING_DIRECTORIES;
+}
 
 function fakeBridge(overrides: Partial<AgentSpawnBridge> = {}): AgentSpawnBridge {
   return {
@@ -328,10 +402,9 @@ describe('orchestrator spawn budgets and guards', () => {
   });
 
   it('WRITES_REQUIRE_GIT rejects write-capable spawns outside a git repo', async () => {
-    // Hermit dir under the drive root: os.tmpdir() may sit under a repo
-    // ancestor (8.3 aliases defeat ceiling matching), so tmpdir is unusable
-    // for "not a repo" hermeticity.
-    const dir = await fs.mkdtemp(path.join(path.parse(process.cwd()).root, 'klyro-norepo-'));
+    // Hermetic tmp dir (see mkNonRepoDir): not under the drive root, which is
+    // read-only/EACCES for the CI test user on POSIX.
+    const dir = await mkNonRepoDir();
     try {
       const tools = ['read_file', 'list_directory', 'glob', 'grep', 'search_files', 'write_file', 'edit_file', 'multi_edit', 'apply_patch', 'shell_exec', 'git_status', 'git_log', 'git_diff', 'run_verify', 'todo_write'];
       const orch = new AgentOrchestrator({ sessionId: 'sess', deps: stubDeps(tools) });
@@ -467,10 +540,8 @@ describe('S6 explicit-cwd worktree routing', () => {
     ...overrides,
   });
 
-  /** Hermetic non-repo dir (drive root: no repo ancestor can claim it). */
-  async function mkNonRepoDir(): Promise<string> {
-    return fs.mkdtemp(path.join(path.parse(process.cwd()).root, 'klyro-norepo-'));
-  }
+  // mkNonRepoDir lives at module scope (shared with the WRITES_REQUIRE_GIT
+  // test above, which is in a different describe block).
 
   async function rmDir(dir: string): Promise<void> {
     for (let i = 0; i < 5; i++) {
@@ -525,11 +596,15 @@ describe('S6 explicit-cwd worktree routing', () => {
       const rec = orch.taskManager.get(r.value.taskId);
       expect(rec).toBeDefined();
       // Resolved explicit cwd kept as-is (readonly passthrough, no worktree).
-      expect(rec?.cwd).toBe(path.join(dir, 'sub'));
+      // orch.spawnAgent realpaths the cwd (8.3 tmp aliases expand), so compare
+      // realpaths on both sides.
+      const expected = await fs.realpath(path.join(dir, 'sub')).catch(() => path.join(dir, 'sub'));
+      expect(rec?.cwd).toBe(expected);
       await rec!.done;
     } finally {
       if (prevWorker === undefined) delete process.env.KLYRO_WORKER;
       else process.env.KLYRO_WORKER = prevWorker;
+      clearGitCeiling();
       await rmDir(dir);
     }
   });
@@ -541,9 +616,12 @@ describe('S6 explicit-cwd worktree routing', () => {
     } catch {
       return; // git unavailable — nothing to assert
     }
+    // This test needs REAL discovery (git init below): drop the ceiling
+    // mkNonRepoDir set, and build the repo dir from plain mkdtemp.
+    clearGitCeiling();
     const prevWorker = process.env.KLYRO_WORKER;
     process.env.KLYRO_WORKER = '0';
-    const dir = await mkNonRepoDir();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'klyro-repo-'));
     try {
       await fs.mkdir(path.join(dir, 'sub'), { recursive: true });
       const git = (args: string[]): void => {

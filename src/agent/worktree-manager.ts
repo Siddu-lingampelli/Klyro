@@ -53,6 +53,13 @@ async function git(repoCwd: string, args: readonly string[]): Promise<{ stdout: 
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_NAMESPACE;
+  // Discovery ceiling: filteredEnv's allowlist would drop it, but a caller
+  // (tests, sandboxes) may legitimately bound `git rev-parse` discovery —
+  // e.g. proving a tmpdir is NOT a repo even when a home-dotfiles repo
+  // claims the whole tmp tree. Pass it through (path list only, no secrets).
+  if (process.env.GIT_CEILING_DIRECTORIES) {
+    env.GIT_CEILING_DIRECTORIES = process.env.GIT_CEILING_DIRECTORIES;
+  }
   const r = await execFileAsync('git', [...args], {
     cwd: repoCwd,
     timeout: GIT_TIMEOUT_MS,

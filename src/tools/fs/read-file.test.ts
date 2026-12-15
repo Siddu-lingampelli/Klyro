@@ -43,8 +43,13 @@ describe('writeFileTool', () => {
   });
 
   it('refuses absolute paths outside cwd', async () => {
+    // Host-shaped absolute outside the tmp cwd (a 'C:\...' path is a valid
+    // relative name on POSIX, so the test must use the native shape).
+    const outside = process.platform === 'win32'
+      ? 'C:\\Windows\\System32\\drivers\\etc\\hosts'
+      : '/etc/klyro-escape-test/hosts';
     const r = await writeFileTool.execute(
-      { path: 'C:\\Windows\\System32\\drivers\\etc\\hosts', content: 'x' },
+      { path: outside, content: 'x' },
       ctx,
     );
     expect(r.ok).toBe(false);
