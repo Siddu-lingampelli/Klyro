@@ -3,12 +3,14 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { filteredVerifyEnv } from './registry.js';
+import { spawnCommandString, killCommandTree } from '../shared/spawn-command.js';
 import { cappedOutput } from '../shared/output-cap.js';
 import type { Failure, FailureType } from './detect.js';
 import { detect } from './detect.js';
 import type { BaselineResult } from './baseline.js';
+import { findDangerousVerifyReason } from './engine.js';
 
 export type FailureClass = 'introduced' | 'pre_existing' | 'flaky' | 'env';
 
@@ -60,53 +62,20 @@ export function classifyFailure(
   return 'introduced';
 }
 
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+// Commands run via spawnCommandString (cmd.exe / sh -c).
 
 export async function rerunOnce(cwd: string, command: string, timeoutMs = 45_000): Promise<boolean> {
   return new Promise((resolve) => {
-    const argv = splitVerifyCommand(command);
-    if (argv.length === 0) { resolve(false); return; }
-    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    if (!command.trim()) { resolve(false); return; }
+    // Same denylist as engine/baseline: rerunOnce re-executes the verify
+    // command (config/repo-derived), so it must be gated before spawn.
+    if (findDangerousVerifyReason(command)) { resolve(false); return; }
+    let child;
+    try {
+      child = spawnCommandString(command, { cwd, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch { resolve(false); return; }
     let done = false;
-    const t = setTimeout(() => { if (!done) { done = true; try { child.kill('SIGKILL'); } catch { /* ignore */ } resolve(false); } }, timeoutMs);
+    const t = setTimeout(() => { if (!done) { done = true; killCommandTree(child); resolve(false); } }, timeoutMs);
     child.on('close', (code) => { if (done) return; done = true; clearTimeout(t); resolve(code === 0); });
     child.on('error', () => { if (done) return; done = true; clearTimeout(t); resolve(false); });
   });
@@ -133,8 +102,21 @@ export async function gatherRepairContext(cwd: string, failure: Failure | undefi
       } catch { /* ignore */ }
     }
   }
-  // hunks: git diff --stat + --unified=2 for changed files
-  const hunks = await execCapturePipe(cwd, 'git diff --stat && echo "---" && git diff -U2 2>&1 | head -n 300');
+  // hunks: git diff --stat + --unified=2 for changed files.
+  // Cross-platform: NO `| head` — cmd.exe has no head; the byte cap in
+  // execCapturePipe (64KiB + 4000-char slice) bounds the output instead.
+  // NOTE: internally-authored, fixed git commands only — deliberately NOT
+  // gated by findDangerousVerifyReason (no repo/model input reaches them);
+  // the `;` separators (POSIX) / `&` (cmd) let the stat run even when the
+  // diff itself fails. When both are empty AND stderr is empty we cannot
+  // distinguish "clean tree" from "not a repo" — acceptable: the repair
+  // prompt still carries the failing-test snippets above.
+  const hunks = await execCapturePipe(
+    cwd,
+    process.platform === 'win32'
+      ? 'git diff --stat 2>&1 & echo --- & git diff -U2 2>&1'
+      : 'git diff --stat 2>&1; echo ---; git diff -U2 2>&1',
+  );
   const blamePath = failure?.files[0]?.path;
   const blame = blamePath && /^[\w./-]+$/.test(blamePath) && !blamePath.includes('..')
     ? await execCaptureArgv(cwd, blamePath, ['--no-pager', 'blame', '--'])
@@ -143,22 +125,31 @@ export async function gatherRepairContext(cwd: string, failure: Failure | undefi
 }
 
 /**
- * `git diff -U2 | head -n 300`: the pipe bounds a well-behaved shell, this
- * bounds one that ignores it (subshell, `;` chain, verbose stderr). Without a
- * cap a chatty command grew the heap without limit before the 4000-char slice.
- * Uses shell:false with argv splitting for security.
+ * Run a fixed, internally-authored git pipeline and capture bounded output
+ * (byte cap here + 4000-char slice by the caller). No `head` pipe: the
+ * command must work through cmd.exe on Windows too.
  */
 const MAX_PIPE_BYTES = 64 * 1024;
+const EXEC_PIPE_TIMEOUT_MS = 20_000;
 function execCapturePipe(cwd: string, cmd: string): Promise<string> {
   return new Promise((resolve) => {
-    const argv = splitVerifyCommand(cmd);
-    if (argv.length === 0) { resolve(''); return; }
-    const child = spawn(argv[0]!, argv.slice(1), { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    if (!cmd.trim()) { resolve(''); return; }
+    let child;
+    try {
+      child = spawnCommandString(cmd, { cwd, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch { resolve(''); return; }
     const sink = cappedOutput(MAX_PIPE_BYTES);
-    child.stdout.on('data', (b: Buffer) => sink.push(b));
-    child.stderr.on('data', (b: Buffer) => sink.push(b));
-    child.on('close', () => resolve(sink.text().slice(0, 4000)));
-    child.on('error', () => resolve(''));
+    let done = false;
+    const finish = (): void => { if (!done) { done = true; resolve(sink.text().slice(0, 4000)); } };
+    // The byte cap bounds memory, not time: a huge tree or a hung git
+    // pager/extension would stall the repair loop forever. Wall-clock
+    // kill, resolving with whatever was captured.
+    const timer = setTimeout(() => { killCommandTree(child); finish(); }, EXEC_PIPE_TIMEOUT_MS);
+    timer.unref?.();
+    child.stdout?.on('data', (b: Buffer) => sink.push(b));
+    child.stderr?.on('data', (b: Buffer) => sink.push(b));
+    child.on('close', () => { clearTimeout(timer); finish(); });
+    child.on('error', () => { clearTimeout(timer); resolve(''); });
   });
 }
 
@@ -168,10 +159,16 @@ function execCaptureArgv(cwd: string, file: string, args: string[]): Promise<str
   return new Promise((resolve) => {
     const child = spawn('git', [...args, file], { cwd, shell: false, env: filteredVerifyEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     const sink = cappedOutput(MAX_BLAME_BYTES);
-    child.stdout.on('data', (b: Buffer) => sink.push(b));
-    child.stderr.on('data', (b: Buffer) => sink.push(b));
-    child.on('close', () => resolve(sink.text().split('\n').slice(0, 20).join('\n')));
-    child.on('error', () => resolve(''));
+    let done = false;
+    const finish = (): void => { if (!done) { done = true; resolve(sink.text().split('\n').slice(0, 20).join('\n')); } };
+    // Same wall-clock bound as execCapturePipe: the repair loop must never
+    // park on a hung git invocation.
+    const timer = setTimeout(() => { killCommandTree(child); finish(); }, EXEC_PIPE_TIMEOUT_MS);
+    timer.unref?.();
+    child.stdout?.on('data', (b: Buffer) => sink.push(b));
+    child.stderr?.on('data', (b: Buffer) => sink.push(b));
+    child.on('close', () => { clearTimeout(timer); finish(); });
+    child.on('error', () => { clearTimeout(timer); resolve(''); });
   });
 }
 

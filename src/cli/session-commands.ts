@@ -1,6 +1,7 @@
 import type { Command } from 'commander';
 import { runOnce } from './run.js';
 import { parsePositiveInt } from './args.js';
+import { resolveConfiguredModel } from './config.js';
 
 /**
  * Session command namespace (extracted from src/index.ts entrypoint).
@@ -78,9 +79,10 @@ export function registerSessionCommands(program: Command): void {
         `klyro: warning: session created in ${rec.cwd}, resuming there (current dir is ${process.cwd()})\n`,
       );
     }
-    const model = opts.model ?? rec.config.model ?? process.env.KLYRO_MODEL;
+    // The session's own saved model beats the ambient KLYRO_MODEL env var.
+    const model = await resolveConfiguredModel(rec.cwd, opts.model, rec.config.model, { fallbackBeforeEnv: true });
     if (!model) {
-      process.stderr.write('klyro: KLYRO_MODEL is not set (or pass --model)\n');
+      process.stderr.write('klyro: no model configured — pass --model, set KLYRO_MODEL, or save one with `klyro login`\n');
       process.exit(2);
     }
     const code = await runOnce({

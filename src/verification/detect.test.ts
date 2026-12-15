@@ -74,19 +74,19 @@ describe('baseline durability (N5: fsync before rename)', () => {
 describe('go scoped command (no toolchain — asserts command string only)', () => {
   it('derives go test ./<pkgdir> from a single related test file', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'klyro-go-scope-'));
-    expect(buildScopedCommand(cwd, 'go test ./...', ['pkg/foo/foo_test.go'])).toBe('go test ./pkg/foo');
+    expect(buildScopedCommand(cwd, 'go test ./...', ['pkg/foo/foo_test.go'])).toBe('go test "./pkg/foo"');
   });
 
   it('dedupes package dirs from multiple related test files', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'klyro-go-scope-'));
     expect(
       buildScopedCommand(cwd, 'go test ./...', ['pkg/a/a_test.go', 'pkg/a/b_test.go', 'pkg/b/c_test.go']),
-    ).toBe('go test ./pkg/a ./pkg/b');
+    ).toBe('go test "./pkg/a" "./pkg/b"');
   });
 
   it('appends package dirs when the base has no ./...', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'klyro-go-scope-'));
-    expect(buildScopedCommand(cwd, 'go test', ['pkg/foo/foo_test.go'])).toBe('go test ./pkg/foo');
+    expect(buildScopedCommand(cwd, 'go test', ['pkg/foo/foo_test.go'])).toBe('go test "./pkg/foo"');
   });
 
   it('falls back to full suite when more than 10 test files relate', () => {
@@ -102,7 +102,7 @@ describe('go scoped command (no toolchain — asserts command string only)', () 
     // mixed: offender dropped, safe survivor scoped
     expect(
       buildScopedCommand(cwd, 'go test ./...', ['../escape_test.go', 'pkg/ok/ok_test.go']),
-    ).toBe('go test ./pkg/ok');
+    ).toBe('go test "./pkg/ok"');
   });
 
   it('cargo keeps the full suite (no file-scoped selection)', () => {

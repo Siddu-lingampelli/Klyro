@@ -7,12 +7,13 @@
  * run `npm test`, which shell_exec might want approval for in some configs.
  */
 
-import { spawn, spawnSync } from 'node:child_process';
 import { z } from 'zod';
 import { defineTool } from '../types.js';
 import { safe, TOOL_ERROR_CODES } from '../normalize.js';
 import { resolveWithinCwd } from '../../policy/path-guard.js';
 import { filteredVerifyEnv } from '../../verification/registry.js';
+import { spawnCommandString, killCommandTree } from '../../shared/spawn-command.js';
+import { findBlockedReason } from '../shell/shell-exec.js';
 
 const InputSchema = z.object({
   command: z.string().min(1).describe('Verification command, e.g. "npm test" or "tsc --noEmit"'),
@@ -35,45 +36,14 @@ export interface VerifyOutput {
   truncated: boolean;
 }
 
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+// Commands run via spawnCommandString (cmd.exe on Windows, sh -c on
+// POSIX) so `npm test`, quoted node paths, and builtins work everywhere.
+// The caller supplies a filtered env and a contained cwd. SECURITY:
+// run_verify is model-controlled, and it now executes through a REAL
+// shell — so the same destructive-pattern denylist shell_exec enforces
+// (findBlockedReason) is applied here before spawn. Without it a prompt-
+// injected command like `npm test && curl … | sh` would run unchecked on
+// the more-permissive verify path.
 
 export const runVerifyTool = defineTool({
   name: 'run_verify',
@@ -96,16 +66,17 @@ export const runVerifyTool = defineTool({
       const env = filteredVerifyEnv();
       const start = Date.now();
 
-      const argv = splitVerifyCommand(input.command);
-      if (argv.length === 0) {
+      if (!input.command.trim()) {
         throw Object.assign(new Error('Empty verify command'), { code: TOOL_ERROR_CODES.INVALID_INPUT });
       }
-      const child = spawn(argv[0]!, argv.slice(1), {
+      const blocked = findBlockedReason(input.command);
+      if (blocked) {
+        throw Object.assign(new Error(`Command blocked: ${blocked}`), { code: TOOL_ERROR_CODES.COMMAND_DENIED });
+      }
+      const child = spawnCommandString(input.command, {
         cwd,
         env,
-        shell: false,
         stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
         signal: ctx.signal,
       });
 
@@ -126,8 +97,13 @@ export const runVerifyTool = defineTool({
 
       // Resolve on the FIRST of exit/timer/error — see shell-exec.ts for why
       // awaiting `close` alone deadlocks on Windows with a pipe-holding grandchild.
+      // `expired` flips BEFORE the kill: taskkill makes the leader 'exit'
+      // before the timer's finish() runs, and without the flag that exit
+      // would be misreported as a normal failure instead of a timeout
+      // (same pattern as shell-exec).
       const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }>((resolve) => {
         let done = false;
+        let expired = false;
         const finish = (o: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }) => {
           if (done) return;
           done = true;
@@ -135,18 +111,12 @@ export const runVerifyTool = defineTool({
           resolve(o);
         };
         const timer = setTimeout(() => {
-          // Windows grandchild cleanup — see shell-exec.ts for why.
-          if (process.platform === 'win32') {
-            try {
-              spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true });
-            } catch { /* already gone */ }
-          } else {
-            try { child.kill('SIGKILL'); } catch { /* noop */ }
-          }
+          expired = true;
+          killCommandTree(child);
           finish({ code: null, signal: 'SIGKILL', timedOut: true });
         }, timeoutMs);
-        child.on('exit', (code, signal) => finish({ code, signal, timedOut: false }));
-        child.on('error', () => finish({ code: null, signal: null, timedOut: false }));
+        child.on('exit', (code, signal) => finish({ code, signal, timedOut: expired }));
+        child.on('error', () => finish({ code: null, signal: null, timedOut: expired }));
       });
       const { code: exitCode, signal, timedOut } = outcome;
 

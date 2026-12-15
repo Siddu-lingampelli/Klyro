@@ -26,6 +26,11 @@ node dist/index.js chat "Explain TypeScript in 2 sentences"
 
 # Interactive
 node dist/index.js chat
+
+# Browser chat UI (Astryx-designed, localhost only; the printed URL carries a
+# per-boot token — keep it private, it is a full shell-driving credential)
+node dist/index.js web
+# → prints http://127.0.0.1:<port>/?t=<token> — open that exact URL in your browser
 ```
 
 ## Exit codes

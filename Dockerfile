@@ -18,9 +18,14 @@
 FROM node:20-slim
 WORKDIR /app
 COPY package.json package-lock.json ./
-# Full install first: devDeps (typescript) are required for the build step.
+# Full install first: devDeps (typescript, vite) are required for the
+# build step — `npm run build` now starts with the Vite web build.
 RUN npm ci
 COPY src ./src
 COPY tsconfig.json ./
+# web build inputs: the Astryx React app + its Vite config...
+COPY web-src ./web-src
+# ...and the copy step that stages web/ into dist/web/ (packaged UI).
+COPY scripts ./scripts
 RUN npm run build && npm prune --omit=dev
 ENTRYPOINT ["node", "dist/index.js"]

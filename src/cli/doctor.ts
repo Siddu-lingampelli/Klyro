@@ -7,7 +7,8 @@
 import * as fs from 'node:fs/promises';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { spawnArgv, killCommandTree } from '../shared/spawn-command.js';
 import { getConfigPath, loadConfig } from './config.js';
 import { resolveProvider, providerHelp } from '../providers.js';
 import { getDefaultSessionsDir } from '../persistence/session.js';
@@ -125,13 +126,41 @@ async function checkSandbox(): Promise<Check> {
   }
 }
 
-function checkPackageManager(): Check {
-  try {
-    const npm = execFileSync('npm', ['--version'], { encoding: 'utf-8', timeout: 5000 }).trim();
-    return { name: 'npm', ok: true, detail: `npm ${npm} ✓` };
-  } catch {
-    return { name: 'npm', ok: false, detail: 'npm not on PATH — install Node ≥20' };
-  }
+async function probeVersionAsync(bin: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnArgv([bin, ...args], {timeout: 5000, stdio: ['ignore', 'pipe', 'pipe']});
+    } catch {
+      resolve(null);
+      return;
+    }
+    let out = '';
+    let settled = false;
+    const finish = (v: string | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(wall);
+      resolve(v);
+    };
+    // Wall-clock guard: spawn's timeout only kills the shim wrapper on
+    // Windows; a wedged grandchild holding stdio would stall 'close'
+    // (and all of doctor) forever. Race it with a tree-kill timer.
+    const wall = setTimeout(() => {
+      killCommandTree(child);
+      finish(null);
+    }, 6000);
+    wall.unref?.();
+    child.stdout?.on('data', (d: Buffer) => { out += d.toString(); });
+    child.on('close', (code) => finish(code === 0 ? out.trim() : null));
+    child.on('error', () => finish(null));
+  });
+}
+
+async function checkPackageManager(): Promise<Check> {
+  const npm = await probeVersionAsync('npm', ['--version']);
+  if (npm) return { name: 'npm', ok: true, detail: `npm ${npm} ✓` };
+  return { name: 'npm', ok: false, detail: 'npm not on PATH — install Node ≥20' };
 }
 
 function checkPath(): Check {
@@ -143,13 +172,10 @@ function checkPath(): Check {
   return { name: 'PATH', ok: true, detail: onPath ? `node dir on PATH ✓` : `node dir not on PATH (${nodeDir || 'unknown'}) — child shells may miss node` };
 }
 
-function checkRipgrep(): Check {
-  try {
-    const v = execFileSync('rg', ['--version'], { encoding: 'utf-8', timeout: 5000 }).trim().split('\n')[0] ?? '';
-    return { name: 'ripgrep', ok: true, detail: `${v} ✓` };
-  } catch {
-    return { name: 'ripgrep', ok: true, detail: 'not found — built-in grep tool is used instead' };
-  }
+async function checkRipgrep(): Promise<Check> {
+  const v = await probeVersionAsync('rg', ['--version']);
+  if (v) return { name: 'ripgrep', ok: true, detail: `${v.split('\n')[0] ?? v} ✓` };
+  return { name: 'ripgrep', ok: true, detail: 'not found — built-in grep tool is used instead' };
 }
 
 function checkTerminal(): Check {
@@ -294,13 +320,13 @@ export async function runDoctor(opts: { json?: boolean; cwd?: string } = {}): Pr
   const cwd = opts.cwd ?? process.cwd();
   const checks: Check[] = [];
   checks.push(checkNode());
-  checks.push(checkPackageManager());
+  checks.push(await checkPackageManager());
   checks.push(checkPath());
   checks.push(await checkConfig());
   checks.push(await checkProvider());
   checks.push(await checkSessions());
   checks.push(await checkGit());
-  checks.push(checkRipgrep());
+  checks.push(await checkRipgrep());
   checks.push(checkTerminal());
   checks.push(checkProxy());
   checks.push(await checkTools());

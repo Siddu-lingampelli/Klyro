@@ -19,7 +19,9 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "tsc",
+    "build": "npm run build:web && tsc && node scripts/copy-web.mjs",
+    "build:web": "vite build --config web-src/vite.config.ts",
+    "web:dev": "vite --config web-src/vite.config.ts",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
     "dev:watch": "tsx watch src/index.ts",
@@ -45,6 +47,9 @@
   ],
   "license": "MIT",
   "dependencies": {
+    "@astryxdesign/core": "0.7.17",
+    "@astryxdesign/theme-neutral": "0.7.17",
+    "@heroicons/react": "2.2.0",
     "commander": "^12.1.0",
     "ink": "^7.1.1",
     "ink-spinner": "^5.0.0",
@@ -56,11 +61,13 @@
     "@eslint/js": "^10.0.1",
     "@types/node": "^22.9.0",
     "@types/react": "^19.2.18",
+    "@vitejs/plugin-react": "4.6.0",
     "eslint": "^10.11.0",
     "ink-testing-library": "^4.0.0",
     "tsx": "^4.23.13",
     "typescript": "^5.5.4",
     "typescript-eslint": "^8.70.1",
+    "vite": "6.3.5",
     "vitest": "^4.1.11"
   }
 }
