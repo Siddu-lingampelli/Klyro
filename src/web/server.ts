@@ -49,6 +49,7 @@ import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { lookup as dnsLookup } from 'node:dns/promises';
 
 import { run } from '../agent/runtime.js';
 import type { RuntimeEvent } from '../agent/runtime.js';
@@ -309,6 +310,14 @@ interface ActiveRun {
  * models from a provider the USER configured, not to fetch arbitrary
  * internal services and echo bodies back.
  */
+/**
+ * Refuse SSRF-shaped hosts for the models probe. String matching alone is not
+ * enough — URL parsers collapse decimal/octal/hex IPv4 (`http://2130706433/`
+ * → `127.0.0.1`), IPv4-mapped IPv6 (`[::ffff:169.254.169.254]`) and short
+ * forms (`127.1`) into hosts a naive list misses. Parse the numeric address
+ * and check the actual range; ordinary hostnames resolve and are re-checked
+ * by the caller before the fetch.
+ */
 function isForbiddenModelsHost(baseUrl: string): boolean {
   let u: URL;
   try {
@@ -318,9 +327,58 @@ function isForbiddenModelsHost(baseUrl: string): boolean {
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return true;
   const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (h === '169.254.169.254' || h === '0.0.0.0' || h === '::' || h === 'metadata.google.internal') return true;
-  if (h.startsWith('169.254.')) return true; // link-local range (metadata on some clouds)
+  if (h === 'metadata.google.internal' || h.endsWith('.internal') && h.startsWith('metadata.')) return true;
+  if (/^[0-9a-f:.]+$/i.test(h)) return isForbiddenNumericAddress(h);
   return false;
+}
+
+/** True when a literal IP (v4 or v6) is loopback, link-local, or unspecified. */
+export function isForbiddenNumericAddress(host: string): boolean {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(host);
+  if (mapped) return isForbiddenNumericAddress(mapped[1]!);
+  // IPv4-mapped IPv6 in hex form: ::ffff:a9fe:a9fe
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1]!, 16);
+    const lo = parseInt(mappedHex[2]!, 16);
+    return isForbiddenNumericAddress(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+  }
+  if (host === '::' || host === '::1' || host === '0.0.0.0') return true;
+  if (/^(fe80|fc|fd)/i.test(host)) return true; // link-local + unique-local v6
+  const parts = host.split('.');
+  if (parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p))) {
+    const [a, b] = parts.map((p) => parseInt(p, 10)) as [number, number, number, number];
+    if (a === 127 || a === 0) return true; // loopback + unspecified
+    if (a === 169 && b === 254) return true; // link-local (cloud metadata)
+    if (a === 10) return true; // RFC1918
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolve a hostname and refuse when ANY resolved address is forbidden. A
+ * name like `169.254.169.254.nip.io` passes string checks and lands on the
+ * metadata endpoint; this closes the DNS hole. Unresolvable names fall through
+ * to the fetch (which will fail on its own) — only definite hits refuse.
+ */
+async function assertModelsHostSafe(baseUrl: string): Promise<string | null> {
+  if (isForbiddenModelsHost(baseUrl)) return 'endpoint host is not allowed for model discovery';
+  let host: string;
+  try {
+    host = new URL(baseUrl.startsWith('http://') || baseUrl.startsWith('https://') ? baseUrl : `https://${baseUrl}`).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    return 'endpoint is not a valid URL';
+  }
+  if (/^[0-9a-f:.]+$/i.test(host)) return null; // literal already checked above
+  try {
+    const addrs = await dnsLookup(host, { all: true, verbatim: true });
+    if (addrs.some((a) => isForbiddenNumericAddress(a.address))) {
+      return 'endpoint host resolves to a private or link-local address';
+    }
+  } catch { /* unresolvable — the fetch will surface its own error */ }
+  return null;
 }
 
 export async function startWebServer(opts: WebServerOptions = {}): Promise<WebServerHandle> {
@@ -849,8 +907,11 @@ export async function startWebServer(opts: WebServerOptions = {}): Promise<WebSe
     // test double / future adapter builder can never probe forbidden
     // hosts. Body baseUrl wins; otherwise fall back to the saved one.
     const bodyBaseUrl = str(body.baseUrl).trim();
-    if (bodyBaseUrl && isForbiddenModelsHost(bodyBaseUrl)) {
-      return { error: 'refused: that base URL host is not allowed for model discovery (metadata/link-local hosts are blocked)', status: 400 };
+    if (bodyBaseUrl) {
+      const unsafeBody = await assertModelsHostSafe(bodyBaseUrl);
+      if (unsafeBody) {
+        return { error: `refused: ${unsafeBody} (metadata/link-local/private hosts are blocked)`, status: 400 };
+      }
     }
     if (opts.buildAdapter) {
       try {
@@ -882,9 +943,11 @@ export async function startWebServer(opts: WebServerOptions = {}): Promise<WebSe
       }
     }
     if (!baseUrl) return { error: 'baseUrl is required — fill it in API settings, then fetch models', status: 400 };
-    // SSRF guard: never probe metadata/link-local hosts or non-http(s).
-    if (isForbiddenModelsHost(baseUrl)) {
-      return { error: 'refused: that base URL host is not allowed for model discovery (metadata/link-local hosts are blocked)', status: 400 };
+    // SSRF guard: never probe metadata/link-local hosts or non-http(s). The
+    // resolved-address check also catches DNS names pointing at private space.
+    const unsafe = await assertModelsHostSafe(baseUrl);
+    if (unsafe) {
+      return { error: `refused: ${unsafe} (metadata/link-local/private hosts are blocked)`, status: 400 };
     }
     try {
       const adapter = provider === 'anthropic'

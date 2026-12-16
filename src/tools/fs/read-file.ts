@@ -84,13 +84,24 @@ export const readFileTool = defineTool<z.infer<typeof InputSchema>, ReadFileOutp
         } else {
           lines = allLines.slice(0, Math.min(allLines.length, windowSize));
         }
-        // Truncation to 8k tokens equivalent ~32k chars
+        // Truncation to 8k tokens equivalent ~32k chars. Truncate on LINE
+        // boundaries: slicing mid-line handed the model a partial last line
+        // (code concatenation produced syntax errors) and no way to tell
+        // which line the cut landed in. lastLine now names the final complete
+        // line returned so the next startLine is unambiguous.
         const maxChars = 32_000;
         let outLines = lines;
         let truncatedTokens = false;
-        const asText = lines.join('\n');
-        if (asText.length > maxChars) {
-          outLines = asText.slice(0, maxChars).split('\n');
+        if (lines.join('\n').length > maxChars) {
+          let used = 0;
+          const kept: string[] = [];
+          for (const l of lines) {
+            const add = l.length + (kept.length > 0 ? 1 : 0);
+            if (used + add > maxChars) break;
+            kept.push(l);
+            used += add;
+          }
+          outLines = kept;
           truncatedTokens = true;
         }
         // cat -n style: prefix line numbers for model readability (when returning)
@@ -102,8 +113,14 @@ export const readFileTool = defineTool<z.infer<typeof InputSchema>, ReadFileOutp
           bytesRead,
           truncated: truncated || truncatedTokens,
         };
-        if (truncatedTokens) {
-          (result as unknown as Record<string, unknown>).hint = 'Truncated to 8k tokens — use startLine/endLine to get more';
+        if (truncatedTokens || truncated) {
+          // Absolute line number of the last line returned, so a continuation
+          // read is `startLine: lastLine + 1` with no guessing.
+          const startLine = input.startLine ?? 1;
+          (result as unknown as Record<string, unknown>).lastLine = startLine + outLines.length - 1;
+          (result as unknown as Record<string, unknown>).hint = truncatedTokens
+            ? `Truncated to 8k tokens — continue with startLine: ${startLine + outLines.length}`
+            : 'File is larger than the read window — continue with startLine/endLine';
         }
         markRead(input.path, ctx.cwd);
         // 8.2 lifecycle: store large results, duplicate detection <50 tokens

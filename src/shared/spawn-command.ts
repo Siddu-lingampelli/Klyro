@@ -112,9 +112,30 @@ export function spawnCommandString(command: string, opts: CommandSpawnOptions = 
  * job (findBlockedReason / findDangerousVerifyReason). Exported for tests.
  */
 export function assertWinCommandQuotesSafe(command: string): void {
+  // Newlines: cmd.exe has no defined behavior for a multi-line /c command —
+  // it can split the line and execute the remainder as a second command.
+  if (/[\r\n]/.test(command)) {
+    throw new Error(
+      'spawnCommandString: command contains a newline, which cmd.exe cannot ' +
+      'parse safely — refusing to spawn. Join the command onto one line.',
+    );
+  }
   let inDouble = false;
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
+    // Caret is cmd's escape character: `^&` becomes a literal `&` that a later
+    // parse layer interprets as a separator — the classic smuggling pair with
+    // delayed expansion. `!` is the delayed-expansion delimiter (`cmd /v:on`),
+    // which expands `!VAR!` after quoting is decided. Neither has a reliable
+    // escape outside batch context, so refuse them in interpolated commands.
+    if (!inDouble && (c === '^' || c === '!')) {
+      throw new Error(
+        `spawnCommandString: command contains a ${c === '^' ? 'caret' : 'bang (!) — delayed-expansion'} ` +
+        'character, which cmd.exe can reinterpret as a command separator or ' +
+        'variable expansion — refusing to spawn. Remove it, or pass the value ' +
+        'through an env var or file instead.',
+      );
+    }
     if (c !== '"') continue;
     if (!inDouble) {
       inDouble = true;

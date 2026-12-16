@@ -14,6 +14,9 @@ describe('update.ts — integrity gate', () => {
     const tmp = os.tmpdir();
     const cp = path.join(tmp, `klyro-update-cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
     process.env.KLYRO_UPDATE_CACHE = cp;
+    // The suite keeps the update gate fail-closed in CI (vitest.config.ts);
+    // these tests stub fetch, so opt this file in explicitly.
+    process.env.KLYRO_UPDATE_CHECK = '1';
   });
 
   it('returns null when integrity does not match', async () => {

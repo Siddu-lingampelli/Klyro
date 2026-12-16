@@ -475,6 +475,40 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
   }
 
   /**
+   * Abort-safety: an assistant message with `tool_use` blocks is committed to
+   * the transcript BEFORE the gate/execute loop runs. If the run aborts (or the
+   * parallel gate breaks early, or the approach gate denies without a result),
+   * any call that never produced a `tool_result` leaves the transcript invalid
+   * for the next provider request AND for resume-from-session — providers
+   * reject unmatched tool_use ids outright (OpenAI 400, Anthropic 400).
+   * Answer every orphan with a structured ABORTED result before returning.
+   */
+  async function settleOrphanedToolCalls(reason: string): Promise<void> {
+    const answered = new Set<string>();
+    for (const m of transcript) {
+      if (m.role !== 'tool') continue;
+      for (const b of m.content) if (b.kind === 'tool_result') answered.add(b.toolCallId);
+    }
+    const orphans: Array<{ id: string; name: string }> = [];
+    for (const m of transcript) {
+      if (m.role !== 'assistant') continue;
+      for (const b of m.content) {
+        if (b.kind !== 'tool_use' || answered.has(b.id)) continue;
+        answered.add(b.id);
+        orphans.push({ id: b.id, name: b.name });
+      }
+    }
+    for (const o of orphans) {
+      const msg: Message = {
+        role: 'tool',
+        content: [mkToolResult(o.id, o.name, { error: 'ABORTED', reason }, true)],
+      };
+      transcript.push(msg);
+      await checkpoint(msg, { toolCallId: o.id, toolName: o.name, input: {}, output: { error: 'ABORTED', reason }, isError: true });
+    }
+  }
+
+  /**
    * 4.5c — end-of-turn summary: emit a turn.summary event (cumulative
    * toolCalls + token counts, per-turn durationMs) and record a compact
    * one-line summary in the transcript.
@@ -557,6 +591,7 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
       const interruptedNote: Message = { role: 'user', content: [text('[system note] Interrupted by user — output above is partial and preserved.')] };
       transcript.push(interruptedNote);
       await checkpoint(interruptedNote);
+      await settleOrphanedToolCalls('run aborted before the tool could run');
       if (store && sessionId) {
         try { await store.setStatus(sessionId, 'aborted', finalText); } catch { /* ignore */ }
       }
@@ -725,6 +760,28 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
           } catch { /* ignore — retry with the transcript as-is */ }
           break;
         }
+        // An abort during streaming is not a provider failure — never fail
+        // over or report it as a stream error. Settle orphaned tool calls and
+        // return the documented `aborted` status.
+        if (ev.code === 'ABORTED' || opts.signal?.aborted) {
+          emit?.({ kind: 'aborted' });
+          if (store && sessionId) {
+            try { await store.setStatus(sessionId, 'aborted', textBuf); } catch { /* ignore */ }
+          }
+          await settleOrphanedToolCalls('run aborted during model streaming');
+          await closeTracer();
+          return {
+            status: 'aborted',
+            steps,
+            toolCalls: toolCallCount,
+            finalText: textBuf,
+            transcript,
+            hasEdits,
+            usage,
+            repairs,
+            verification: hasEdits ? withRepairTokens({ ok: false, attempts: verificationAttempts }) : undefined,
+          };
+        }
         // L15 failover: a terminal provider error swaps to the next chained
         // adapter and re-issues the step (bounded by chain length). Context
         // overflow is excluded — it owns its own recovery above, and a
@@ -841,6 +898,7 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
       const interruptedNote: Message = { role: 'user', content: [text('[system note] Interrupted by user — output above is partial and preserved.')] };
       transcript.push(interruptedNote);
       await checkpoint(interruptedNote);
+      await settleOrphanedToolCalls('run aborted before the tool could run');
       if (store && sessionId) {
         try { await store.setStatus(sessionId, 'aborted', finalText); } catch { /* ignore */ }
       }
@@ -926,7 +984,12 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
       const verifyEnabled = opts.verify?.enabled !== false;
       const verifyCmd = opts.verify?.command ?? detectVerifyCommand(opts.cwd);
       const maxRepairs = opts.verify?.maxRepairAttempts ?? 3;
-      if (verifyEnabled && hasEdits && verifyCmd && verificationAttempts < maxRepairs) {
+      // Run verification at least once even when repairs are configured off
+      // (maxRepairAttempts <= 0): skipping the run entirely made the
+      // fall-through return claim `verification.ok: true` for code that was
+      // never checked. One run, no repair turns, honest outcome.
+      const verificationBudget = Math.max(1, maxRepairs);
+      if (verifyEnabled && hasEdits && verifyCmd && verificationAttempts < verificationBudget) {
         emit?.({ kind: 'verification_started', command: verifyCmd });
         let vResult: Awaited<ReturnType<typeof verify>> | undefined;
         // 6.3 — scoped run if edited files known
@@ -1026,7 +1089,12 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
           const introducedPaths = new Set(edited);
           const failurePaths = new Set(vResult.failure?.files.map((f) => f.path).filter(Boolean) ?? []);
           const overlaps = [...failurePaths].some((p) => introducedPaths.has(p) || introducedPaths.has(path.basename(p)));
-          if (!overlaps) {
+          // Untracked edits (shell_exec writes are not attributed to a path)
+          // can introduce a same-type failure the baseline cannot distinguish
+          // from the pre-existing one. With no tracked path to rule it out,
+          // never certify success — keep repairing instead.
+          const untrackedEdits = edited.length === 0;
+          if (!overlaps && !untrackedEdits) {
             inRepairTurn = false;
             emit?.({ kind: 'verification_succeeded', command: verifyCmd });
             emit?.({ kind: 'final_text', text: finalText });
@@ -1479,6 +1547,12 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
         if (opts.signal?.aborted) break;
       }
     }
+    // Abort safety (both paths): an abort mid-gate, mid-chunk, or mid-approval
+    // leaves committed tool_use blocks with no tool_result. Settle them before
+    // the step continues so replay/resume never sees an invalid transcript.
+    if (opts.signal?.aborted) {
+      await settleOrphanedToolCalls('run aborted before the tool could run');
+    }
     // 4.5c — the tool turn completed: summarize (cumulative counts).
     await emitTurnSummary();
     // P0 — drain finished sub-agent completions into parent visibility.
@@ -1526,6 +1600,7 @@ export async function run(opts: RunOptions, deps: RuntimeDeps): Promise<RunResul
     const interruptedNote: Message = { role: 'user', content: [text('[system note] Interrupted by user — output above is partial and preserved.')] };
     transcript.push(interruptedNote);
     await checkpoint(interruptedNote);
+    await settleOrphanedToolCalls('run aborted before the tool could run');
     if (store && sessionId) {
       try { await store.setStatus(sessionId, 'aborted', finalText); } catch { /* ignore */ }
     }

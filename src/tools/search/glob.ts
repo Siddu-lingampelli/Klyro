@@ -98,7 +98,9 @@ async function walk(
       continue;
     }
     const rel = path.relative(root, full).split(path.sep).join('/');
-    if (matcher.test(rel)) {
+    // Push only files: a directory literally named `foo.ts` matched `**/*.ts`
+    // and burned a result slot, then read_file on it failed as EISDIR.
+    if (!isDir && matcher.test(rel)) {
       out.push(full);
       if (out.length >= cap) onCap();
     }

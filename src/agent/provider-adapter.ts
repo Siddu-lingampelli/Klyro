@@ -333,7 +333,10 @@ async function* streamChatCompletions(
     // owns the compress-and-retry recovery) so callers can distinguish it
     // from 429/5xx backoff cases.
     const isOverflow = res.status === 413 || /request_too_large|too_large|prompt_too_long|context_length|maximum context length/i.test(rawErr);
-    const retryable = !isOverflow && (res.status >= 500 || res.status === 429);
+    // Transient statuses: 5xx, 429 (rate limit), 408 (request timeout),
+    // 409/425 (conflict / too early — common from OpenAI-compatible proxies
+    // and load balancers). Everything else is terminal for this adapter.
+    const retryable = !isOverflow && (res.status >= 500 || res.status === 429 || res.status === 408 || res.status === 409 || res.status === 425);
     const retryAfterMs = retryable ? parseRetryAfterMs(res.headers?.get('retry-after')) : undefined;
     yield {
       kind: 'error',
@@ -470,7 +473,14 @@ async function* streamChatCompletions(
   } catch (err) {
     if (!terminalEmitted) {
       const msg = err instanceof Error ? err.message : String(err);
-      yield { kind: 'error', code: 'STREAM', message: msg, retryable: true };
+      // A caller-initiated abort (user Ctrl-C) is not a provider failure and
+      // must never be retried or fail over — surface it as its own terminal
+      // code so the runtime can report `aborted` rather than `no_final`.
+      if (req.signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        yield { kind: 'error', code: 'ABORTED', message: msg, retryable: false };
+      } else {
+        yield { kind: 'error', code: 'STREAM', message: msg, retryable: true };
+      }
     }
   } finally {
     clearTimeout(timer);

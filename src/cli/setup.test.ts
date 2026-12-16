@@ -91,7 +91,9 @@ describe('runFirstRunSetup', () => {
   });
 
   it('reuses an already-saved key instead of re-asking', async () => {
-    fs.writeFileSync(process.env.KLYRO_CREDENTIALS_FILE!, JSON.stringify({ openai: 'sk-kept' }));
+    // 0600: POSIX getStoredKey() refuses group/other-readable credential
+    // files; a default-mode write would fail this only on Linux CI.
+    fs.writeFileSync(process.env.KLYRO_CREDENTIALS_FILE!, JSON.stringify({ openai: 'sk-kept' }), { encoding: 'utf-8', mode: 0o600 });
     const ans = await runFirstRunSetup(asker(['1', '', '', '']));
     expect(ans).not.toBeNull();
     expect(ans!.keySaved).toBe(true);

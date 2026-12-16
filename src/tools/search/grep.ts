@@ -114,12 +114,17 @@ export const grepTool = defineTool({
 });
 
 function globToRegex(g: string): RegExp {
+  // `*.ts` must match nested files too (like glob.ts): a bare `*` becomes
+  // `[^/]*` anchored at the start, which silently excluded every file not at
+  // the repo root — the exact pattern the tool description tells the model
+  // to use. `(?:.*\/)?` makes a leading `**/`-free pattern match any depth.
   const escaped = g
     .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*\*/g, '::DS::')
+    .replace(/\*\*\//g, '::DS::')
+    .replace(/\*\*/g, '.*')
     .replace(/\*/g, '[^/]*')
     .replace(/\?/g, '[^/]')
-    .replace(/::DS::/g, '.*');
+    .replace(/::DS::/g, '(?:.*/)?');
   return new RegExp(`^${escaped}$`);
 }
 

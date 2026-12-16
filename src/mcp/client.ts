@@ -11,6 +11,20 @@
 import type { ChildProcess } from 'node:child_process';
 import type { McpServerSpec } from './config.js';
 import { spawnArgv, killCommandTree } from '../shared/spawn-command.js';
+import { filteredEnv } from '../tools/shell/shell-exec.js';
+
+/**
+ * Env for a stdio MCP server: the same secret-filtered allowlist every other
+ * child spawn uses (shell_exec, hooks, verify). The full parent environment
+ * used to pass through here, handing any third-party server the user's model
+ * keys, cloud credentials, and SSH agent vars. Server-specific secrets belong
+ * in the spec's `env` map (which supports ${env:VAR} expansion and makes the
+ * grant explicit in the config file).
+ */
+function mcpChildEnv(specEnv?: Record<string, string>): NodeJS.ProcessEnv {
+  const base = filteredEnv();
+  return specEnv ? { ...base, ...specEnv } : base;
+}
 
 export interface McpToolDef {
   name: string;
@@ -110,7 +124,7 @@ export class McpClient implements McpClientLike {
         // servers are the common case) need the cmd /c wrapper.
         child = spawnArgv([command, ...(this.spec.args ?? [])], {
           stdio: ['pipe', 'pipe', 'pipe'],
-          env: { ...process.env, ...(this.spec.env ?? {}) },
+          env: mcpChildEnv(this.spec.env),
         });
       } catch (err) {
         // spawnArgv's quoteWinArg rejection is a load-bearing safety

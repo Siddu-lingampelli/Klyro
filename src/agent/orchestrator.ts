@@ -824,7 +824,23 @@ export class AgentOrchestrator {
     if (!rec) {
       return { ok: false, error: { code: 'NOT_FOUND', message: `Unknown task: ${taskId}` } };
     }
-    this.taskManager.cancel(taskId, 'stopped via task_stop');
+    // Cancel the whole subtree, children first: stopping a parent used to
+    // leave its running children burning tokens until their own timeouts.
+    const all = this.taskManager.list();
+    const ids: string[] = [taskId];
+    const walk = (pid: string): void => {
+      for (const r of all) {
+        if (r.parentTaskId === pid) {
+          ids.push(r.id);
+          walk(r.id);
+        }
+      }
+    };
+    walk(taskId);
+    ids.reverse();
+    for (const id of ids) {
+      this.taskManager.cancel(id, 'stopped via task_stop');
+    }
     const final = this.taskManager.get(taskId)!;
     return { ok: true, value: { taskId, status: final.status } };
   }

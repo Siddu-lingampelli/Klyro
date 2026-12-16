@@ -36,7 +36,10 @@ function writeConfig(obj: Record<string, unknown>): void {
 }
 
 function writeCreds(obj: Record<string, string>): void {
-  fs.writeFileSync(process.env.KLYRO_CREDENTIALS_FILE!, JSON.stringify(obj), 'utf-8');
+  // 0600: on POSIX getStoredKey() refuses group/other-readable credential
+  // files, so a default-mode write makes every stored-key assertion fail
+  // on Linux CI (Windows skips the mode check, masking it locally).
+  fs.writeFileSync(process.env.KLYRO_CREDENTIALS_FILE!, JSON.stringify(obj), { encoding: 'utf-8', mode: 0o600 });
 }
 
 describe('resolveProvider persisted layers', () => {

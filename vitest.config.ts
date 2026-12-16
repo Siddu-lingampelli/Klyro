@@ -13,9 +13,11 @@ process.env.KLYRO_CONFIG_DIR = path.join(hermeticHome, '.klyro');
 process.env.KLYRO_CONFIG = path.join(hermeticHome, '.klyro', 'settings.json');
 process.env.KLYRO_CREDENTIALS_FILE = path.join(hermeticHome, '.klyro', 'credentials.json');
 process.env.KLYRO_UPDATE_CACHE = path.join(hermeticHome, '.klyro', 'update-cache.json');
-// The update gate is fail-closed in CI (never phone home); tests that stub
-// fetch exercise the real path, so opt them IN explicitly.
-process.env.KLYRO_UPDATE_CHECK = '1';
+// The update gate is fail-closed in CI (never phone home). Tests that exercise
+// the real path stub fetch and opt in via KLYRO_UPDATE_CHECK=1 themselves
+// (see src/cli/update.test.ts); the suite keeps the gate closed by default so
+// a stray code path cannot hit registry.npmjs.org from CI.
+delete process.env.KLYRO_UPDATE_CHECK;
 
 export default defineConfig({
   test: {

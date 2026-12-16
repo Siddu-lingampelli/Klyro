@@ -30,20 +30,13 @@ const baseCtx: ToolContext = { cwd: process.cwd(), env: {} };
  * home-directory dotfiles repo (`C:\Users\me\.git`) claims every tmp
  * subdir, making ensureGitRepo() return true and the WRITES_REQUIRE_GIT
  * guard never fire (WORKTREE_FAILED instead). Fix: mkdtemp under tmpdir,
- * then set GIT_CEILING_DIRECTORIES=<dir> in the test process env — git
- * stops ascending at the ceiling, so discovery fails regardless of what
- * claims tmpdir. worktree-manager's git() strips GIT_DIR/GIT_WORK_TREE
- * but filteredEnv() passes GIT_CEILING_DIRECTORIES through? It does NOT
- * (allowlist is PATH/HOME/USER/.../NPM_/PNPM_/YARN_ + PWD/TMPDIR/TEMP) —
- * so instead we also delete GIT_* discovery by pointing HOME... no.
- * Reliable approach: create the tmp dir, then verify with git itself
- * (using the ceiling, which we set only for the verification probe) that
- * this dir resolves non-repo, and leave GIT_CEILING_DIRECTORIES set for
- * the test's duration via process.env, re-exported by worktree-manager:
- * its git() builds env from filteredEnv() — GIT_CEILING_DIRECTORIES is
- * filtered OUT — so the ceiling must be applied by git() itself... hence
- * the production fix: worktree-manager passes GIT_CEILING_DIRECTORIES
- * through (see worktree-manager.ts). The probe below uses the same env.
+ * then set GIT_CEILING_DIRECTORIES=<parent-of-dir> in the test process
+ * env — worktree-manager's git() passes it through, so discovery fails
+ * regardless of what claims tmpdir.
+ *
+ * The ceiling is process-global: EVERY caller must clearGitCeiling() in
+ * its finally block or later tests (and sibling files in the same worker)
+ * inherit it and see real repos as non-repos.
  */
 async function probeIsRepo(dir: string): Promise<boolean> {
   const { execFileSync } = await import('node:child_process');
@@ -414,6 +407,7 @@ describe('orchestrator spawn budgets and guards', () => {
       // Rejected pre-worktree: no task may have been created.
       expect(orch.taskManager.list()).toHaveLength(0);
     } finally {
+      clearGitCeiling();
       // Best-effort cleanup: never throw from `finally` (it would mask the
       // test body's own failure — no-unsafe-finally). Leftover tmp dirs are
       // reaped by the OS temp cleaner.
@@ -566,6 +560,7 @@ describe('S6 explicit-cwd worktree routing', () => {
       if (!r.ok) expect(r.error.code).toBe('WRITES_REQUIRE_GIT');
       expect(orch.taskManager.list()).toHaveLength(0);
     } finally {
+      clearGitCeiling();
       await rmDir(dir);
     }
   });

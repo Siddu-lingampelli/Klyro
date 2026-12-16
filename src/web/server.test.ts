@@ -165,7 +165,7 @@ describe('klyro web server', () => {
   const fixtureRoot = (): string => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'klyro-web-root-'));
     fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><title>Klyro</title><script src="/assets/index-fixture.js"></script>', 'utf-8');
+    fs.writeFileSync(path.join(dir, 'index.html'), '<!doctype html><html><head><title>Klyro</title><script src="/assets/index-fixture.js"></script></head><body><div id="root"></div></body></html>', 'utf-8');
     fs.writeFileSync(path.join(dir, 'assets', 'index-fixture.js'), '/* klyro web fixture bundle */', 'utf-8');
     return dir;
   };
@@ -242,12 +242,13 @@ describe('klyro web server', () => {
   });
 
   it('enforces the token when one is configured (opt-in gate)', async () => {
+    const root = webRootFor();
     handle = await startWebServer({
       cwd: workCwd,
       store: new SessionStore(sessionsDir),
       buildAdapter: () => scriptedAdapter([textReply('hi')]),
       token: 'test-token-123',
-      ...(webRootFor() ? { webRoot: webRootFor() } : {}),
+      ...(root ? { webRoot: root } : {}),
     });
     expect(handle.url).toContain('?t=test-token-123');
 
@@ -266,12 +267,13 @@ describe('klyro web server', () => {
   });
 
   it('serves /assets/* without a token but never injects the token there', async () => {
+    const root = webRootFor();
     handle = await startWebServer({
       cwd: workCwd,
       store: new SessionStore(sessionsDir),
       buildAdapter: () => scriptedAdapter([textReply('hi')]),
       token: 'test-token-456',
-      ...(webRootFor() ? { webRoot: webRootFor() } : {}),
+      ...(root ? { webRoot: root } : {}),
     });
     // /assets/* are EXEMPT from the gate (browser script/link fetches
     // can't carry the header; the bundle holds no secrets). A missing

@@ -176,7 +176,7 @@ export const applyPatchTool = defineTool({
   isConcurrencySafe: false,
   execute: async (input, ctx) => {
     return safe(async () => {
-      const lines = input.patch.split('\n');
+      const lines = input.patch.replace(/\r\n/g, '\n').split('\n');
       interface FileSection {
         op: 'update' | 'add';
         path: string;
@@ -259,15 +259,28 @@ export const applyPatchTool = defineTool({
           });
         }
         await guardWrite(ctx.cwd, sec.path, resolved);
-        const hasTrailingNewline = current.endsWith('\n');
-        const fileLines = current.split('\n');
+        // Encoding fidelity (mirrors edit_file): a CRLF file must keep CRLF,
+        // and a BOM must survive. Hunks are matched with LF-normalized lines
+        // so a patch written with LF context still applies to a CRLF file —
+        // without this every hunk on a Windows-authored file was HUNK_MISMATCH
+        // (context "line2" vs file line "line2\r").
+        let raw = current;
+        const hasBOM = raw.startsWith('\uFEFF');
+        if (hasBOM) raw = raw.slice(1);
+        const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+        const normalized = raw.replace(/\r\n/g, '\n');
+        const hasTrailingNewline = normalized.endsWith('\n');
+        const fileLines = normalized.split('\n');
         if (hasTrailingNewline && fileLines[fileLines.length - 1] === '') fileLines.pop();
         const next = applyHunks(sec.path, fileLines, hunks);
-        await assertSameTarget(ctx.cwd, sec.path, resolved);
+        let outText = next.join('\n') + (hasTrailingNewline ? '\n' : '');
+        if (eol === '\r\n') outText = outText.replace(/\n/g, '\r\n');
+        if (hasBOM) outText = '\uFEFF' + outText;
+        await assertSameTarget(ctx.cwd, sec.path, resolved, ctx.agentAllowedPaths);
         await fs.mkdir(path.dirname(resolved), { recursive: true });
         // Symlink-swap guard (mirrors the creation path above).
         await assertNotSymlink(resolved);
-        await fs.writeFile(resolved, next.join('\n') + (hasTrailingNewline ? '\n' : ''), 'utf-8');
+        await fs.writeFile(resolved, outText, 'utf-8');
         patchedFiles.push(sec.path);
       }
       if (patchedFiles.length === 0) throw Object.assign(new Error('No files patched — invalid patch format'), { code: 'INVALID_PATCH' });
