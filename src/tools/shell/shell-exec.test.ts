@@ -47,9 +47,13 @@ describe('shellExecTool', () => {
 
   it('caps full output of infinite emitters (no OOM/disk fill)', async () => {
     await withTempCwd(async (_cwd, ctx) => {
+      // Shell-BUILTIN flood, no interpreter startup: `node -e` cold start on
+      // a loaded CI runner ate most of the 3s window before the first byte,
+      // so `timedOut` passed while `truncated` flaked false. `printf` in the
+      // shell emits megabytes instantly on every platform path.
       const flood = IS_WIN
         ? 'powershell -NoProfile -Command "while($true){ \'x\'*100 }"'
-        : `node -e "while(true) console.log('x'.repeat(100))"`;
+        : `while :; do printf '%s\\n' '${'x'.repeat(100)}'; done`;
       const r = await shellExecTool.execute({ command: flood, timeoutMs: 3000 }, ctx);
       assertExactOk(r);
       // Times out (killed), output bounded, full file capped at ~512 KiB.
